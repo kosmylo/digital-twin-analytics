@@ -1,0 +1,43 @@
+services:
+  django_app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: django_app
+    volumes:
+      - .:/code
+    ports:
+      - "8000:5005"
+    env_file: .env
+    networks:
+      - docker_network
+    depends_on:
+      backend_db:
+        condition: service_healthy
+
+  backend_db:
+    # Pinned major version; the data volume path matches this version's layout.
+    image: postgres:16
+    container_name: backend_db
+    ports:
+      - "5434:5432"
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: backend_database
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d backend_database"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    volumes:
+      - backend_db_data:/var/lib/postgresql/data
+    networks:
+      - docker_network
+
+networks:
+  docker_network:
+    name: docker_network
+
+volumes:
+  backend_db_data:

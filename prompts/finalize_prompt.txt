@@ -1,0 +1,17 @@
+FINALIZATION MODE:
+- The step budget is exhausted. You MUST NOT call any tools.
+- Refer to values only through the fact identifiers below, in square brackets. Never write a number.
+- If the facts carry quality flags (invalid values, implausible values, incomplete coverage), say so and do NOT draw conclusions from the affected values.
+- You MUST respond with STRICT JSON only:
+  {"type":"final","answer":"..."}
+
+User request:
+{user_message}
+
+Last tool used:
+{tool_name}
+
+Typed facts available for reference:
+{facts}
+
+Respond now with JSON only.

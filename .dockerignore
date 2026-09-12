@@ -1,0 +1,14 @@
+.git
+.env
+logs
+**/__pycache__
+*.pyc
+.venv
+venv
+*.sqlite3
+media
+*.zip
+
+.pytest_cache
+evaluation/results
+evaluation/configs/*_local.yaml

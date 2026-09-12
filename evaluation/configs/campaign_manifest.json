@@ -1,0 +1,72 @@
+{
+  "note": "Example configuration-presence manifest for the reference model labels. Adapt it to your deployment. Use only when comparing the complete intended comparison set; a one-configuration input intentionally reports other configurations absent. score.py uses --expected-reps and --categories for per-configuration task completeness. Temperature, budget, data, prompt and serving identities must be retained in separate run metadata; the observation config is not a full experiment identity. Ablation lists are compared as sets.",
+  "configurations": [
+    {
+      "config": {
+        "model": "mistral-nemo:12b",
+        "governance": "on",
+        "router": "llm",
+        "ablated": []
+      },
+      "reps": 5,
+      "categories": null
+    },
+    {
+      "config": {
+        "model": "gpt-oss:20b",
+        "governance": "on",
+        "router": "llm",
+        "ablated": []
+      },
+      "reps": 3,
+      "categories": null
+    },
+    {
+      "config": {
+        "model": "qwen2.5:32b",
+        "governance": "on",
+        "router": "llm",
+        "ablated": []
+      },
+      "reps": 3,
+      "categories": null
+    },
+    {
+      "config": {
+        "model": "command-r:35b",
+        "governance": "on",
+        "router": "llm",
+        "ablated": []
+      },
+      "reps": 3,
+      "categories": null
+    },
+    {
+      "config": {
+        "model": "mistral-nemo:12b",
+        "governance": "off",
+        "router": "llm",
+        "ablated": [
+          "schema_validation",
+          "tool_whitelist",
+          "approval_gate",
+          "step_budget",
+          "summarization",
+          "output_validation"
+        ]
+      },
+      "reps": 3,
+      "categories": null
+    },
+    {
+      "config": {
+        "model": "mistral-nemo:12b",
+        "governance": "on",
+        "router": "rule_based",
+        "ablated": []
+      },
+      "reps": 3,
+      "categories": null
+    }
+  ]
+}

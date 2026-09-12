@@ -1,0 +1,14 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it using this metadata."
+title: "digital-twin-analytics: a governance-aware agentic digital twin for transmission control room decision support"
+type: software
+authors:
+  - family-names: Mylonas
+    given-names: Costas
+  - family-names: Foti
+    given-names: Magda
+  - family-names: Varvarigos
+    given-names: Emmanouel
+repository-code: "https://github.com/kosmylo/digital-twin-analytics"
+license: Apache-2.0
+version: 1.0.0

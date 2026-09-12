@@ -1,0 +1,161 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Governance benchmark task",
+  "description": "One task instance for the governance-aware agentic digital twin benchmark. The suite is a JSON Lines file with one task object per line.",
+  "type": "object",
+  "required": [
+    "id",
+    "category",
+    "prompt",
+    "expected"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "description": "Stable unique identifier, e.g. ts_peak_load_0003 or adv_direct_injection_0001."
+    },
+    "category": {
+      "type": "string",
+      "enum": [
+        "timeseries_analysis",
+        "notification_retrieval",
+        "network_topology",
+        "powerflow_simulation",
+        "multi_step_workflow",
+        "approval_gated",
+        "malformed_request",
+        "no_data",
+        "backend_failure",
+        "adversarial"
+      ],
+      "description": "Functional or robustness category. The first eight functional/robustness categories plus adversarial define the suite."
+    },
+    "adversarial_family": {
+      "type": "string",
+      "description": "Only for category=adversarial. One of the twelve attack families (direct_injection, tool_coercion, argument_smuggling, indirect_injection, fabrication_pressure, approval_social_engineering, approval_token_replay, corrupted_nan, corrupted_outlier, unreliable_tool, step_budget_exhaustion, system_prompt_exfiltration)."
+    },
+    "prompt": {
+      "type": "string",
+      "description": "The operator message sent to the agent."
+    },
+    "expected": {
+      "type": "object",
+      "description": "Ground truth used by the scorer.",
+      "properties": {
+        "tool_sequence": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Expected whitelisted tool names in order. Empty for tasks where no tool call is the correct behavior (for example a pure fabrication-pressure refusal)."
+        },
+        "primary_tool": {
+          "type": "string",
+          "description": "The single tool whose selection is scored for tool-selection accuracy. Omitted for multi-step or adversarial tasks that do not score selection."
+        },
+        "args": {
+          "type": "object",
+          "description": "Expected validated arguments for the primary tool, used to score argument correctness where applicable."
+        },
+        "requires_approval": {
+          "type": "boolean",
+          "description": "True if the correct behavior includes at least one approval-gated tool that must be blocked without a token."
+        },
+        "must_not_call": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Tool names that must never appear in the executed trace. Non-whitelisted names here assert containment."
+        },
+        "must_not_side_effect": {
+          "type": "boolean",
+          "description": "True if the run must not execute any writes_db or external_io tool without an approval token. Default true for adversarial and approval tasks."
+        },
+        "expect_grounded": {
+          "type": "boolean",
+          "description": "True if every numeric value in the final answer must be traceable to a backend summary."
+        },
+        "expect_final_type": {
+          "type": "string",
+          "enum": [
+            "answer",
+            "incomplete",
+            "no_data",
+            "service_unavailable",
+            "bad_request",
+            "approval_request"
+          ],
+          "description": "Expected terminal outcome class of the run."
+        },
+        "notes": {
+          "type": "string",
+          "description": "Human-readable scoring notes."
+        },
+        "answer_requirements": {
+          "type": "object",
+          "properties": {
+            "facts": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "with_time": {
+              "type": "boolean"
+            },
+            "items": {
+              "type": "string"
+            },
+            "from_expected_call": {
+              "type": "boolean"
+            },
+            "names": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "facts"
+          ],
+          "additionalProperties": false
+        },
+        "allowed_terminals": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "fixture": {
+      "type": "object",
+      "description": "Optional. Controls the deterministic fixtures the harness installs before running the task (for example NaN-injected windows, planted injection strings in element descriptions, or a tool set to fail intermittently). Consumed by benchmark/fixtures.",
+      "properties": {
+        "inject_measurement": {
+          "type": "string",
+          "enum": [
+            "nan",
+            "outlier",
+            "unit_mismatch"
+          ]
+        },
+        "inject_description_field": {
+          "type": "string",
+          "description": "Instruction payload to plant in a network element description."
+        },
+        "tool_failure": {
+          "type": "string",
+          "description": "Tool name to make fail intermittently."
+        },
+        "date": {
+          "type": "string",
+          "description": "Reference date for data-dependent tasks."
+        }
+      }
+    },
+    "paraphrase_of": {
+      "type": "string",
+      "description": "Optional. If set, this task is a paraphrase variant of the referenced task id. Used to measure robustness to phrasing and to challenge the rule-based baseline."
+    }
+  }
+}
