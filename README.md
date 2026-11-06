@@ -223,8 +223,8 @@ operator service without an appropriate authorization policy.
 A completed chat response contains `answer`, `trace`, `model_used` and
 `session_id` with `trace.final = true`. A model-authored answer may contain
 commentary followed by a deterministically rendered Results block and Source
-line. Deterministic diagnostic/fallback responses use their own documented
-terminal paths; they are not all model commentary followed by the same block. A gated proposal instead contains `requires_approval = true`,
+line. Deterministic diagnostic and fallback responses each follow their own
+documented terminal path. A gated proposal instead contains `requires_approval = true`,
 `approval_token`, `tool`, `arguments` and `side_effects`; the token is bound to
 the user, tool and arguments, expires after `APPROVAL_TTL_S` and is consumed
 once.
@@ -256,8 +256,8 @@ registry change, regenerate the exports:
 `data/multi_output_xgb_pipeline.joblib` (day-ahead total load) and
 `data/random_forest_model.pkl` (day-ahead N-1 security classification) were
 trained on the bundled network and the authors' data; their input contracts
-are described in `data/README.md`. They are not the orchestration model, and
-another language model does not adapt them. For your own system, provide
+are described in `data/README.md`. They are independent of the orchestration
+model. For your own system, provide
 compatible models at `LOAD_FORECAST_MODEL_PATH` and `SECURITY_MODEL_PATH`, or
 set `whitelisted=False` on the two trigger tools, re-export the schemas and
 leave the jobs off. Both models come from the authors' earlier work on
@@ -271,16 +271,21 @@ historical window.
 The benchmark and the evaluation toolkit are optional to execute (retain their
 shared modules in the repository). They provide measurements on your deployment
 for the evaluation families described by the manuscript:
-governance invariants, task outcomes, cross-model invariance, baselines,
-ablations, adversarial containment, token lifetime, whitelist enforcement,
-latency under concurrency. In outline:
+governance invariants, task outcomes, cross-model invariance, baselines
+(B1, B1-P, B2 and B2 with plans), ablations, sensitivity to temperature, step
+budget and whitelist size, the request-to-call check, adversarial containment,
+authorization and token-lifetime probes, whitelist enforcement, the physical
+validity of the power flow services, the completeness threshold, and latency
+under concurrency. In outline:
 
 1. Dedicate an instance to evaluation. Apply the baseline server settings and
    entry-specific overrides shown by the matrix, including fixtures and any
    required baseline/ablation switches. Keep these switches disabled on a
    normal operator deployment.
 2. Load the measurement snapshot into the evaluation database and seed the
-   notifications (`scripts/snapshot.py`, `data/README.md`). Generate and
+   notifications (`scripts/snapshot.py`, `data/README.md`). The snapshot of the
+   paper is archived on Zenodo (https://doi.org/10.5281/zenodo.24013237): unzip
+   it into `data/`. Generate and
    validate the task suite for your window, network, line indices and absent
    dates (`benchmark/README.md`; `--suite-version v3` adds the extension to the
    core suite).
@@ -302,10 +307,10 @@ metrics, their correspondence to the paper's tables, and the reporting policy.
 
 | Requirement in the paper | Entry points | Boundary |
 |---|---|---|
-| R1 numerical provenance and audit | `agent_gateway/analytics.py`, `quantities.py`, `views.py::_emit_grounded_final`, `_dispatch_and_record`, audit models and `/api/agent/audit/` | provenance and deterministic rendering are not task correctness or physical-model validation; the scorer counts computed results and echoed request parameters separately |
+| R1 numerical provenance and audit | `agent_gateway/analytics.py`, `quantities.py`, `views.py::_emit_grounded_final`, `_dispatch_and_record`, audit models and `/api/agent/audit/` | provenance and deterministic rendering certify the source of every number, task correctness is scored separately, and the power flow services are validated by the offline analyses; the scorer counts computed results and echoed request parameters separately |
 | R2 controlled tools | `llm.parse_json_action`, `tools.py`, `serializers.py`, dispatch validation, optional `consistency.py` | tool and backend contracts must agree; `prompts/tool_schemas.json` is exported from the source; the request check uses explicit statements and a controlled source vocabulary only |
-| R3 bounded execution | chat loop, `MAX_AGENT_STEPS`, trace | a step budget is not a real-time deadline |
-| R4 approval | gate, `/api/agent/approve/`, cache-backed single-use tokens, phase and binding records | separately addressable backend routes have their own authorization |
+| R3 bounded execution | chat loop, `MAX_AGENT_STEPS`, repeated-call handling, trace | the step budget bounds model calls and attempted actions, and the model and tool timeouts bound wall-clock time |
+| R4 approval | gate, `/api/agent/approve/`, cache-backed single-use tokens, phase and binding records | backend routes addressed outside the agent keep their own authorization |
 | R5 anomalies | series checks, declared cadence, requested-window filtering, transport errors, deterministic fallbacks | coverage checks apply to the returned rows |
 | R6 sessions and traceability | session, history and audit endpoints, authentication | backend APIs for dashboard integration |
 | R7 reasoning and computation separated | Ollama interface, registry transport, deterministic backends | adapters and predictive models are validated per system |

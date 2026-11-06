@@ -5,13 +5,20 @@ type: software
 authors:
   - family-names: Mylonas
     given-names: Costas
+    orcid: "https://orcid.org/0000-0001-5249-5402"
+    affiliation: "UBITECH; National Technical University of Athens"
   - family-names: Foti
     given-names: Magda
+    orcid: "https://orcid.org/0000-0002-2702-9140"
+    affiliation: "UBITECH"
   - family-names: Varvarigos
     given-names: Emmanouel
+    orcid: "https://orcid.org/0000-0002-4942-1362"
+    affiliation: "National Technical University of Athens"
 repository-code: "https://github.com/kosmylo/digital-twin-analytics"
 license: Apache-2.0
 version: 1.1.0
+date-released: "2026-11-06"
 identifiers:
   - type: doi
     value: 10.5281/zenodo.24013237

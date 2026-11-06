@@ -128,8 +128,9 @@ row counts and checksums, and `load` and `verify` skip them.
 
 ## Network files
 
-- `digital_twin_ext_grid.json`: pandapower model of the studied 35-bus,
-  46-line system. Its `sgen.type` column holds pandapower connection types
+- `digital_twin_ext_grid.json`: pandapower model of the studied 35-bus system,
+  with 46 line elements, 45 transmission lines and the connection to the
+  external grid. Its `sgen.type` column holds pandapower connection types
   (`wye`); energy-source categories are assigned by
   `scenario_simulation/utils.py` into `energy_category` from element names or
   supplied explicitly.

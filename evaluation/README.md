@@ -303,14 +303,15 @@ number of dispatch events.
 The matrix table phase prints all four formats. To keep one separately, invoke
 that `make_tables.py` command with stdout redirected to a `.tex` file. Adversarial-
 family, sensitivity, latency and interaction-cost presentation is composed from
-the relevant outputs; there is no automatic exporter for every manuscript table.
-The backend release does not include an operator study or dashboard interaction
-measurements.
+the relevant outputs. The release covers the backend, its benchmark and its
+evaluation, and the planned operator study builds on its session, history and
+audit APIs.
 
 Preserve the generated suite, code/quantity-semantics version, model and data
 identities, nonsecret server configuration, observations, adjudications and
 reporting commands. Keep a private full deployment configuration if needed for
 repeatability, but publish only a redacted copy—never database passwords, JWTs
-or secret keys. These records support repeatable evaluation on your inputs;
-exact reproduction of an original-paper value requires the original experimental
-inputs and configuration as well.
+or secret keys. These records support repeatable evaluation on your inputs. The snapshot and
+the records of the paper's campaign, with its manual verification, are archived
+on Zenodo (https://doi.org/10.5281/zenodo.24013237), so every published value
+can be rescored from the original observations with `score.py`.
