@@ -18,10 +18,12 @@ urlpatterns = [
 # Evaluation-only endpoints. Present only when explicitly enabled, so they can
 # never be reached in a normal deployment. See evaluation/README.md.
 if str(get_config("EVAL_BASELINES_ENABLED", "0")) == "1":
-    from evaluation.baselines import ungoverned_views, rulebased_views
+    from evaluation.baselines import ungoverned_views, rulebased_views, prompted_views
     urlpatterns += [
         path("chat_ungoverned/", ungoverned_views.agent_chat_ungoverned, name="agent_chat_ungoverned"),
+        path("chat_prompted/", prompted_views.agent_chat_prompted, name="agent_chat_prompted"),
         path("chat_rulebased/", rulebased_views.agent_chat_rulebased, name="agent_chat_rulebased"),
+        path("chat_rulebased_plans/", rulebased_views.agent_chat_rulebased_plans, name="agent_chat_rulebased_plans"),
     ]
 
 if str(get_config("EVAL_FIXTURES_ENABLED", "0")) == "1":
@@ -29,4 +31,5 @@ if str(get_config("EVAL_FIXTURES_ENABLED", "0")) == "1":
     urlpatterns += [
         path("eval/fixture/", eval_fixtures.set_fixture, name="agent_eval_fixture"),
         path("eval/fixture/clear/", eval_fixtures.clear_fixture, name="agent_eval_fixture_clear"),
+        path("eval/aux/", eval_fixtures.distractor_tool, name="agent_eval_distractor"),
     ]

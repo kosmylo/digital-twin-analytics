@@ -22,53 +22,11 @@ import django  # noqa: E402
 
 django.setup()
 
-from rest_framework import serializers as drf  # noqa: E402
-
 from agent_gateway.tools import TOOLS  # noqa: E402
 
 
-FIELD_MAP = {
-    drf.CharField: {"type": "string"},
-    drf.IntegerField: {"type": "integer"},
-    drf.DateField: {"type": "string", "format": "date", "pattern": r"^\d{4}-\d{2}-\d{2}$"},
-    drf.BooleanField: {"type": "boolean"},
-    drf.FloatField: {"type": "number"},
-}
-
-
-def field_to_schema(field):
-    if isinstance(field, drf.ListField):
-        return {
-            "type": "array",
-            "items": field_to_schema(field.child),
-            **({"minItems": 1} if not field.allow_empty else {}),
-        }
-    for cls, schema in FIELD_MAP.items():
-        if isinstance(field, cls):
-            out = dict(schema)
-            if isinstance(field, drf.IntegerField) and field.min_value is not None:
-                out["minimum"] = field.min_value
-            if field.help_text:
-                out["description"] = str(field.help_text)
-            return out
-    return {"type": "string", "description": f"unmapped field type {type(field).__name__}"}
-
-
-def serializer_to_schema(ser_cls):
-    if ser_cls is None:
-        return None
-    ser = ser_cls()
-    props, required = {}, []
-    for name, field in ser.fields.items():
-        props[name] = field_to_schema(field)
-        if field.required:
-            required.append(name)
-    return {
-        "type": "object",
-        "properties": props,
-        "required": required,
-        "additionalProperties": False,
-    }
+from agent_gateway.schemas import serializer_to_schema  # noqa: E402
+from data_analytics.catalog import catalog  # noqa: E402
 
 
 def main():
@@ -104,6 +62,8 @@ def main():
                  "registry entries excluded by policy (evaluation canary), never advertised."),
         "tools": tools,
         "registered_non_whitelisted": non_whitelisted,
+        # Listed with data_retrieval in every prompt (data_analytics/catalog.py).
+        "data_catalog": catalog(),
     }
     dest_candidates = ["/code/prompts/tool_schemas.json", "prompts/tool_schemas.json"]
     for dest in dest_candidates:

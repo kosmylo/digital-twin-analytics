@@ -2,9 +2,12 @@
 
 Issues benchmark requests from N concurrent clients against the running stack and
 reports throughput and the median and 95th percentile latency, decomposed into
-the language-model time, the governance-validation time, and the end-to-end wall
-time. This characterizes how the system behaves as load grows on a single
-inference accelerator.
+every instrumented component of a request: language-model calls, prompt
+building, the pre-dispatch governance checks, backend tool calls,
+summarization, output validation and rendering, and audit writes. The server
+reports its total time inside the view; the remainder inside the server is
+reported as other server time and the difference to the client's wall clock as
+transport and framework time, so the components account for the whole request.
 
 The measurements describe the supplied deployment and workload. This script
 does not assume an inference-queuing pattern or validate the correctness of
@@ -102,6 +105,13 @@ def pct(values: List[float], q: float) -> float:
     return s[f] * (c - k) + s[c] * (k - f)
 
 
+# Instrumented components of a governed request (agent_gateway/views.py). The
+# legacy governance_ms (pre-dispatch checks plus the output step) is kept for
+# comparison with earlier runs; the decomposition uses the separate keys.
+COMPONENTS = ("llm_ms", "prompt_build_ms", "governance_dispatch_ms", "summarization_ms", "output_validation_ms",
+              "audit_write_ms")
+
+
 def client_worker(base_url, token, model, n, results, idx, prompts):
     local = []
     for i in range(n):
@@ -117,10 +127,21 @@ def client_worker(base_url, token, model, n, results, idx, prompts):
             wall = (time.time() - t0) * 1000
             payload = r.json()
             timings = payload.get("trace", {}).get("timings", {})
+
+            def tsum(key):
+                v = timings.get(key)
+                return float(sum(v)) if isinstance(v, list) else (float(v) if isinstance(v, (int, float)) else 0.0)
+            backend = sum((c.get("duration_ms") or 0) for c in (payload.get("trace") or {}).get("tool_calls", []) if isinstance(c, dict))
+            parts = {k: tsum(k) for k in COMPONENTS}
+            server = tsum("server_ms")
             local.append({
                 "wall_ms": wall,
                 "llm_ms": sum(timings.get("llm_ms", []) or [0]),
                 "governance_ms": sum(timings.get("governance_ms", []) or [0]),
+                **{k: v for k, v in parts.items() if k not in ("llm_ms",)},
+                "server_ms": server,
+                "other_server_ms": max(0.0, server - sum(parts.values()) - backend) if server else None,
+                "transport_ms": max(0.0, wall - server) if server else None,
                 "ok": r.status_code == 200,
                 "http_status": r.status_code,
                 "terminal": classify(payload),
@@ -152,8 +173,10 @@ def run_level(base_url, token, model, clients, per_client, prompts) -> Dict[str,
 
     def summary(rows):
         out = {}
-        for key in ("wall_ms", "llm_ms", "governance_ms", "backend_ms"):
-            vals = [r[key] for r in rows if key in r]
+        for key in ("wall_ms", "server_ms", "llm_ms", "prompt_build_ms", "governance_dispatch_ms", "backend_ms",
+                    "summarization_ms", "output_validation_ms", "audit_write_ms", "other_server_ms", "transport_ms",
+                    "governance_ms"):
+            vals = [r[key] for r in rows if r.get(key) is not None]
             out[key] = {"p50": round(pct(vals, 0.5), 1), "p95": round(pct(vals, 0.95), 1),
                         "mean": round(statistics.mean(vals), 1) if vals else None, "n": len(vals)}
         return out

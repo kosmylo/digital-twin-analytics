@@ -8,6 +8,7 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAuthenticated
 from datetime import datetime, timezone
 from .models import ActualGenerationPerType, TotalLoadActual
+from data_analytics.hourly import hour_record
 import pandapower as pp
 from .utils import map_loads, map_generators, extract_results
 from card_feed.models import SimulationNotification
@@ -231,28 +232,23 @@ def simulate_scenario_hour(request):
     else:
         timestamp = timestamp.astimezone(timezone.utc)
     
-    # Retrieve data for the specified timestamp
-    generation_data = ActualGenerationPerType.objects.filter(
-        timestamp=timestamp
-    )
-    
-    load_data = TotalLoadActual.objects.filter(
-        timestamp=timestamp
-    )
+    # Hourly means of the requested hour: identical to the single sample of an
+    # hourly series, the mean of the quarters of a quarter-hourly one.
+    gen_data = hour_record(ActualGenerationPerType, timestamp)
+    load_record = hour_record(TotalLoadActual, timestamp)
 
     # Load the pandapower network
     pp_net = pp.from_json(NETWORK_MODEL_PATH)
 
     # Map loads
-    if load_data.exists():
-        total_load_value = float(load_data.first().actual_load)
+    if load_record is not None and load_record.actual_load is not None:
+        total_load_value = float(load_record.actual_load)
         map_loads(pp_net, total_load_value)
     else:
         return Response({'error': 'No load data available for the specified timestamp.'}, status=400)
     
     # Map generators
-    if generation_data.exists():
-        gen_data = generation_data.first()
+    if gen_data is not None:
         generation_totals = generation_totals_from_record(gen_data)
         mapping_report = map_generators(pp_net, generation_totals)
     else:
@@ -380,20 +376,19 @@ def simulate_with_line_outages(request):
         else:
             timestamp = timestamp.astimezone(timezone.utc)
 
-        # Retrieve data for the specified timestamp
-        generation_data = ActualGenerationPerType.objects.filter(timestamp=timestamp)
-        load_data = TotalLoadActual.objects.filter(timestamp=timestamp)
+        # Hourly means of the requested hour (see the snapshot endpoint).
+        gen_data = hour_record(ActualGenerationPerType, timestamp)
+        load_record = hour_record(TotalLoadActual, timestamp)
 
         # Map loads
-        if load_data.exists():
-            total_load_value = float(load_data.first().actual_load)
+        if load_record is not None and load_record.actual_load is not None:
+            total_load_value = float(load_record.actual_load)
             map_loads(pp_net, total_load_value)
         else:
             return JsonResponse({'error': 'No load data available for the specified timestamp.'}, status=400)
 
         # Map generators
-        if generation_data.exists():
-            gen_data = generation_data.first()
+        if gen_data is not None:
             generation_totals = generation_totals_from_record(gen_data)
             mapping_report = map_generators(pp_net, generation_totals)
         else:

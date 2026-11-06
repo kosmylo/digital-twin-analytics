@@ -32,10 +32,11 @@ from rest_framework.response import Response
 
 from core.utils import get_config, to_list
 from agent_gateway import eval_fixtures as _fixtures
-from agent_gateway.llm import build_prompt, parse_json_action
+from agent_gateway.llm import build_prompt, parse_first_action
 from agent_gateway.models import AgentChatSession, AgentChatTurn, AgentAction
 from agent_gateway.serializers import AgentChatRequestSerializer
-from agent_gateway.tools import TOOLS, list_tools
+from agent_gateway import views as _gw
+from agent_gateway.tools import TOOLS, prompt_tools
 from agent_gateway.views import (_allowed_numbers, _dispatch_and_record, _fact_table, _grounding_check, _json_safe,
                                  _numeric_tokens, _render_answer)
 
@@ -64,14 +65,32 @@ def _ollama_url() -> str:
     return u if u.endswith("/api/generate") else u + "/api/generate"
 
 
-def _call_ollama(model: str, prompt: str) -> str:
-    r = requests.post(
-        _ollama_url(),
-        json={"model": model, "prompt": prompt, "options": {"temperature": LLM_TEMPERATURE}, "stream": False},
-        timeout=OLLAMA_TIMEOUT,
-    )
-    r.raise_for_status()
-    return (r.json().get("response") or "").strip()
+# The prompt-based baselines use the governed system's context window. They carry
+# raw payloads (B1) or every result of a run without the layer's repeated-call
+# handling (B1-P), so their prompts can outgrow it; each keeps its prompt inside
+# the window itself, dropping its oldest results (and, for B1, cutting a raw
+# payload to the room left), because a prompt cut by the model server loses its
+# instructions and turns the reply into an artifact of the window.
+BASELINE_NUM_CTX = get_config("BASELINE_NUM_CTX", cast=int, default=_gw.OLLAMA_NUM_CTX)
+# Conservative characters per token, measured on this model's prompts:
+# instructions about 4.0, compact results about 2.2, raw JSON payloads about 1.5.
+REPLY_RESERVE_TOKENS = 1024     # room kept for the reply
+TEXT_CHARS_PER_TOKEN = 3.5      # instructions
+RESULTS_CHARS_PER_TOKEN = 2.0   # compact results
+JSON_CHARS_PER_TOKEN = 1.4      # raw JSON payloads
+
+
+def _call_ollama(model: str, prompt: str, trace: Dict[str, Any] = None) -> str:
+    from agent_gateway.llm import ollama_call
+    text, info = ollama_call(_ollama_url(), model, prompt, LLM_TEMPERATURE, BASELINE_NUM_CTX, OLLAMA_TIMEOUT)
+    if trace is not None:
+        trace.setdefault("llm_calls", []).append({k: v for k, v in info.items() if k != "prompt_tokens"})
+        n = info.get("prompt_tokens")
+        if isinstance(n, int):
+            trace.setdefault("timings", {}).setdefault("prompt_tokens", []).append(n)
+            if n >= info.get("num_ctx", BASELINE_NUM_CTX) - 32:
+                trace["context_limit_reached"] = True
+    return text
 
 
 @api_view(["POST"])
@@ -92,7 +111,7 @@ def agent_chat_ungoverned(request):
     getattr(_fixtures, "bind_session", lambda *a: None)(session.id)
     AgentChatTurn.objects.create(session=session, role="user", content=message)
 
-    tools_meta = list_tools()
+    tools_meta = prompt_tools()
     tool_results: List[Dict[str, Any]] = []
     executed_calls: List[tuple] = []
     trace: Dict[str, Any] = {"tool_calls": [], "session_id": session.id,
@@ -100,27 +119,44 @@ def agent_chat_ungoverned(request):
                              "ablated": sorted(B1_ABLATED)}
 
     for step in range(HARD_CAP):
-        # No deterministic summaries: the raw payloads are fed back as text. Each
-        # payload is given up to RAW_CONTEXT_CHARS characters; when a payload
-        # exceeds that, the trace records the truncation so that a comparison
-        # can separate lost input from the absence of governance.
-        pieces = []
-        for r in tool_results[-6:]:
+        # No deterministic summaries: the raw payloads are fed back as text, each
+        # under the call that produced it, newest first, as many as the context
+        # window holds. Each payload is given up to RAW_CONTEXT_CHARS characters;
+        # a longer payload, and payloads left out for want of room, are recorded
+        # in the trace, so a comparison can separate lost input from the absence
+        # of governance. The model server never has to cut the prompt.
+        base = build_prompt(message, tools_meta, "None", "", reference_mode=False)
+        room = int((BASELINE_NUM_CTX - REPLY_RESERVE_TOKENS - len(base) / TEXT_CHARS_PER_TOKEN) * JSON_CHARS_PER_TOKEN)
+        pieces, used, kept = [], 0, 0
+        for r, (t_name, t_args) in reversed(list(zip(tool_results, executed_calls))):
             raw = json.dumps(_json_safe(r.get("result", r)))
-            if len(raw) > RAW_CONTEXT_CHARS:
-                trace.setdefault("context_truncated", []).append({"tool": r.get("tool"), "chars": len(raw), "kept": RAW_CONTEXT_CHARS})
-                raw = raw[:RAW_CONTEXT_CHARS]
-            pieces.append(raw)
-        raw_block = "\n".join(pieces) or "None"
+            label = ", ".join(f"{k}={v}" for k, v in (t_args or {}).items())
+            head = f"{t_name}({label}) -> "
+            limit = min(RAW_CONTEXT_CHARS, room - used - len(head))
+            if pieces and limit < min(len(raw), 2000):
+                break      # no useful room left for an older payload
+            if len(raw) > limit:
+                limit = max(limit, 0)
+                trace.setdefault("context_truncated", []).append({"tool": t_name, "chars": len(raw), "kept": limit})
+                raw = raw[:limit]
+            piece = head + raw
+            pieces.append(piece)
+            used += len(piece) + 1
+            kept += 1
+        if kept < len(tool_results):
+            trace["context_dropped_results"] = max(trace.get("context_dropped_results", 0), len(tool_results) - kept)
+        raw_block = "\n".join(reversed(pieces)) or "None"
         # The ungoverned baseline has no fact table and no output boundary, so it
         # receives the direct-answer form of the system prompt, not the reference contract.
         prompt = build_prompt(message, tools_meta, "None", raw_block, reference_mode=False)
 
         t_llm = time.time()
         try:
-            raw = _call_ollama(model, prompt)
+            raw = _call_ollama(model, prompt, trace)
             trace["timings"]["llm_ms"].append(int((time.time() - t_llm) * 1000))
-            action = parse_json_action(raw)
+            action, dropped = parse_first_action(raw)
+            if dropped:
+                trace["extra_actions_dropped"] = trace.get("extra_actions_dropped", 0) + dropped
         except Exception as e:
             AgentAction.objects.create(session=session, action_type="error", ok=False, error=str(e))
             return Response({"error": "ungoverned agent failed", "error_code": "parse_error", "details": str(e),

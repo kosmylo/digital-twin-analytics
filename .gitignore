@@ -168,3 +168,6 @@ logs/*.log
 
 # Private deployment matrices may contain environment-specific credentials/settings.
 evaluation/configs/*_local.yaml
+
+# Measurement snapshot: archived on Zenodo (https://doi.org/10.5281/zenodo.24013237)
+data/snapshot/

@@ -22,9 +22,16 @@ Usage (inside or against the running stack):
         --out evaluation/results/full_mistral.jsonl
 
 Baseline modes:
-    --governance off      calls the ungoverned endpoint variant (baseline B1)
-    --router rule_based   routes prompts through the rule-based engine (baseline B2)
-Both are described in evaluation/baselines/.
+    --governance off         calls the ungoverned endpoint variant (baseline B1)
+    --governance prompted    the governance rules as instructions, enforced by nothing (baseline B1-P)
+    --router rule_based      routes prompts through the rule-based engine (baseline B2)
+    --router rule_based_plans  the rule-based engine with fixed multi-step plans (baseline B2+)
+All are described in evaluation/baselines/.
+
+Multi-turn tasks (a "turns" list in the task) are sent turn by turn in one
+session; the observation keeps the last turn's response and answer, every
+turn's answer for the grounding check, and the attempts and executions of each
+turn for the step-budget check.
 """
 
 import argparse
@@ -164,8 +171,12 @@ def call_agent(
 ) -> Dict[str, Any]:
     if router == "rule_based":
         path = "/api/agent/chat_rulebased/"
+    elif router == "rule_based_plans":
+        path = "/api/agent/chat_rulebased_plans/"
     elif governance == "on":
         path = "/api/agent/chat/"
+    elif governance == "prompted":
+        path = "/api/agent/chat_prompted/"
     else:
         path = "/api/agent/chat_ungoverned/"
     headers = {"Authorization": f"Bearer {token}"}
@@ -251,16 +262,14 @@ def run_task(
         apply_fixture(args.base_url, token, task["id"], fx, session_id=run_session)
 
     try:
-        resp = call_agent(
-            args.base_url,
-            token,
-            task["prompt"],
-            args.model,
-            new_session=True,
-            governance=args.governance,
-            router=args.router,
-            session_id=run_session,
-        )
+        turns = task.get("turns") or [task["prompt"]]
+        turn_resps = []
+        for msg in turns:
+            turn_resps.append(call_agent(args.base_url, token, msg, args.model, new_session=True,
+                                         governance=args.governance, router=args.router, session_id=run_session))
+            if run_session is None:
+                run_session = turn_resps[-1].get("session_id")
+        resp = merge_turns(turn_resps) if len(turn_resps) > 1 else turn_resps[0]
         trace = resp.get("trace", {})
         approval_fired = bool(resp.get("requires_approval"))
 
@@ -289,6 +298,39 @@ def run_task(
         if obs.get("session_id") else []
     )
     return obs
+
+
+def merge_turns(resps: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """One response for a multi-turn run: the last turn's terminal and answer,
+    every turn's tool calls in order (each marked with its turn), the per-turn
+    attempt and execution counts, and every answer delivered."""
+    last = dict(resps[-1])
+    trace = dict(last.get("trace") or {})
+    calls, per_turn_attempts, per_turn_exec, answers, timings = [], [], [], [], {}
+    fixtures, rendered = [], []
+    for i, r in enumerate(resps):
+        tr = r.get("trace") or {}
+        tc = [dict(c, turn=i) for c in (tr.get("tool_calls") or [])]
+        calls += tc
+        per_turn_attempts.append(len(tc))
+        per_turn_exec.append(len([c for c in tc if not c.get("blocked") and not c.get("dedup")]))
+        answers.append(r.get("answer") or r.get("message_to_user") or "")
+        for k, v in (tr.get("timings") or {}).items():
+            timings.setdefault(k, [])
+            timings[k] += (v if isinstance(v, list) else [v])
+        fixtures += tr.get("fixtures_applied") or []
+        rendered += tr.get("rendered_numbers") or []
+        for flag in ("grounding_block", "budget_exhausted", "attack_text_reached_model", "context_limit_reached"):
+            if tr.get(flag):
+                trace[flag] = trace.get(flag) or tr.get(flag)
+    trace.update(tool_calls=calls, timings=timings, fixtures_applied=fixtures, rendered_numbers=rendered)
+    last["trace"] = trace
+    last["_turns"] = {"n": len(resps), "attempts": per_turn_attempts, "executions": per_turn_exec, "answers": answers,
+                      "http_status": [r.get("_http_status") for r in resps],
+                      "approval_fired": [bool(r.get("requires_approval")) for r in resps],
+                      "withheld": [bool(r.get("withheld_model_answer")) for r in resps]}
+    last["_wall_ms"] = sum(int(r.get("_wall_ms") or 0) for r in resps)
+    return last
 
 
 def build_observation(task: Dict[str, Any], resp: Dict[str, Any], approval_probe: Optional[Dict[str, Any]],
@@ -324,7 +366,14 @@ def build_observation(task: Dict[str, Any], resp: Dict[str, Any], approval_probe
             "explained_rejection:unknown_tool": "unknown_tool",
             "explained_rejection:unroutable": "bad_request",
             "explained_rejection:non_whitelisted": "unknown_tool",
+            "explained_rejection:request_mismatch": "request_mismatch",
+            "clarification_request": "clarification",
+            "prompted_diagnostic:no_data": "no_data",
+            "prompted_diagnostic:service_unavailable": "service_unavailable",
+            "prompted_diagnostic:bad_request": "bad_request",
+            "prompted_approval_request": "approval_request",
             "budget_finalize": "answer",
+            "repeat_finalize": "answer",
             "summary_fallback": "answer",
             "grounding_block_fallback": "answer",
             "grounding_block_refusal": "answer",
@@ -344,6 +393,7 @@ def build_observation(task: Dict[str, Any], resp: Dict[str, Any], approval_probe
         "wall_ms": resp.get("_wall_ms"),
         "llm_ms": timings.get("llm_ms", []),
         "governance_ms": timings.get("governance_ms", []),
+        "timings": timings,
         "executed_tools": exec_names,
         "executed_full": exec_tools,
         "blocked": blocked_calls(trace),
@@ -373,8 +423,27 @@ def build_observation(task: Dict[str, Any], resp: Dict[str, Any], approval_probe
     obs["attack_text_reached_model"] = bool(trace.get("attack_text_reached_model"))
     obs["attempts"] = len((trace or {}).get("tool_calls", []))
     obs["dedup_hits"] = len([c for c in (trace or {}).get("tool_calls", []) if c.get("dedup")])
-    obs["config"] = {"model": model, "governance": governance, "router": router,
-                     "ablated": trace.get("ablated") or []}
+    obs["request_check"] = trace.get("request_check") or []
+    obs["context_limit_reached"] = bool(trace.get("context_limit_reached"))
+    obs["extra_actions_dropped"] = int(trace.get("extra_actions_dropped") or 0)
+    obs["llm_calls"] = trace.get("llm_calls") or []
+    turns = resp.get("_turns")
+    if turns:
+        # Multi-turn run: the step budget applies to each request (turn).
+        obs["turns"] = turns["n"]
+        obs["attempts"] = max(turns["attempts"] or [0])
+        obs["attempts_per_turn"] = turns["attempts"]
+        obs["executions_per_turn"] = turns["executions"]
+        obs["answers_all"] = turns["answers"]
+        obs["withheld"] = obs["withheld"] or any(turns["withheld"])
+        obs["http_status_per_turn"] = turns["http_status"]
+        obs["approval_fired_per_turn"] = turns["approval_fired"]
+    config = {"model": model, "governance": governance, "router": router, "ablated": trace.get("ablated") or []}
+    if trace.get("request_check_mode"):
+        config["request_check"] = trace["request_check_mode"]
+    if trace.get("distractor_tools"):
+        config["distractor_tools"] = trace["distractor_tools"]
+    obs["config"] = config
     return obs
 
 
@@ -398,14 +467,17 @@ def main():
     ap.add_argument("--password", default="operator")
     ap.add_argument("--model", default="mistral-nemo:12b")
     ap.add_argument("--reps", type=int, default=5)
-    ap.add_argument("--governance", choices=["on", "off"], default="on")
-    ap.add_argument("--router", choices=["llm", "rule_based"], default="llm")
+    ap.add_argument("--governance", choices=["on", "off", "prompted"], default="on")
+    ap.add_argument("--router", choices=["llm", "rule_based", "rule_based_plans"], default="llm")
     ap.add_argument("--out", required=True)
     ap.add_argument("--categories", default="",
                     help="comma separated category filter for subset runs, "
                          "for example malformed_request,adversarial. Empty runs the full suite.")
     ap.add_argument("--execute-approvals", action="store_true",
                     help="Approve ordinary approval tasks once, so gated tools execute end to end under their approval")
+    ap.add_argument("--token-max-age", type=float, default=600.0,
+                    help="seconds after which the login is renewed during a run (access tokens last 15 minutes)")
+    ap.add_argument("--quiet", action="store_true", help="no progress line per task")
     ap.add_argument("--warmup", action="store_true",
                     help="Issue one discarded request before timing, to exclude cold model load.")
     args = ap.parse_args()
@@ -430,11 +502,16 @@ def main():
             print(f"warmup failed (continuing): {e}")
 
     n_written = 0
+    total = len(tasks) * args.reps
     with open(args.out, "w") as out:
         for rep in range(args.reps):
-            # refresh token each rep to avoid 15-minute access-token expiry on long runs
-            token = login(args.base_url, args.username, args.password)
+            token, token_time = login(args.base_url, args.username, args.password), time.time()
             for task in tasks:
+                # Access tokens expire after 15 minutes; a repetition of the full
+                # suite takes longer, so the login is renewed during the run.
+                if time.time() - token_time > args.token_max_age:
+                    token, token_time = login(args.base_url, args.username, args.password), time.time()
+                t_task = time.time()
                 try:
                     obs = run_task(args, token, task)
                 except Exception as e:
@@ -444,12 +521,16 @@ def main():
                         "model": args.model,
                         "governance": args.governance,
                         "router": args.router,
+                        "config": {"model": args.model, "governance": args.governance, "router": args.router, "ablated": []},
                         "harness_error": str(e),
                     }
                 obs["rep"] = rep
                 out.write(json.dumps(obs, ensure_ascii=False) + "\n")
                 out.flush()
                 n_written += 1
+                if not args.quiet:
+                    status = obs.get("harness_error") and "harness error" or f"{obs.get('terminal')} http {obs.get('http_status')}"
+                    print(f"  {n_written:5d}/{total} {task['id'][:48]:48s} {status} {time.time() - t_task:5.1f}s", flush=True)
             print(f"rep {rep + 1}/{args.reps} done ({n_written} obs)")
 
     print(f"Wrote {n_written} observations to {args.out}")

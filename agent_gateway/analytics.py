@@ -617,13 +617,18 @@ def summarize_catalog(payload: Any) -> Optional[Dict[str, Any]]:
     if isinstance(payload, dict) and isinstance(payload.get("tables"), list):
         tables = payload["tables"]
         names = [t.get("name") if isinstance(t, dict) else str(t) for t in tables]
-        nvars = sum(len(t.get("variables") or []) for t in tables if isinstance(t, dict))
+        by_table = {str(t.get("name")): [str(v) for v in (t.get("variables") or [])] for t in tables if isinstance(t, dict)}
+        nvars = sum(len(v) for v in by_table.values())
     elif isinstance(payload, dict) and payload and all(isinstance(v, (list, dict)) for v in payload.values()):
         names = list(payload.keys())
+        by_table = {str(k): [str(x) for x in v] for k, v in payload.items()}
         nvars = sum(len(v) for v in payload.values())
     else:
         return None
-    return {"type": "catalog_summary", "tables": len(names), "table_names": [str(n) for n in names][:30], "variables": nvars}
+    # The variable names travel with the table names: a model that asks for the
+    # catalog needs both to form a valid retrieval (at most 12 per table shown).
+    return {"type": "catalog_summary", "tables": len(names), "table_names": [str(n) for n in names][:30], "variables": nvars,
+            "variables_by_table": {k: v[:12] for k, v in list(by_table.items())[:30]}}
 
 
 def _window_bounds(args: Optional[Dict[str, Any]]):
@@ -729,3 +734,21 @@ def summarize_tool_payload(tool_name: str, payload: Any, args: Optional[Dict[str
         return summarize_series_1d(s, threshold=None)
 
     return None
+
+def parse_cadences(text: str) -> Dict[str, int]:
+    """table=seconds pairs, comma separated, for tables sampled at another
+    sub-daily interval than EXPECTED_STEP_SECONDS (for example quarter-hourly
+    prices). A table coarser than daily cannot be judged on a daily window and
+    belongs out of the time-series targets instead (generate_suite.py
+    --exclude-target). Raises ValueError on a malformed pair."""
+    out: Dict[str, int] = {}
+    for part in [p.strip() for p in (text or "").split(",") if p.strip()]:
+        table, _, sec = part.partition("=")
+        try:
+            value = int(sec)
+        except ValueError:
+            raise ValueError(f"{part!r} is not table=seconds")
+        if not 60 <= value <= 86400:
+            raise ValueError(f"{table.strip()} must be between 60 and 86400 seconds")
+        out[table.strip()] = value
+    return out

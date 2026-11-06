@@ -4,6 +4,10 @@ services:
       context: .
       dockerfile: Dockerfile
     container_name: django_app
+    # The entrypoint runs through bash, so the mounted script needs no execute
+    # permission (archives and Windows checkouts can drop it).
+    entrypoint: ["bash", "/code/cron-django-entrypoint.sh"]
+    command: ["gunicorn", "--config", "gunicorn-cfg.py", "core.wsgi"]
     volumes:
       - .:/code
     ports:
@@ -11,6 +15,10 @@ services:
     env_file: .env
     networks:
       - docker_network
+    # Lets the container reach services on the host (a model server, a measurement
+    # database) as host.docker.internal on Linux engines too.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       backend_db:
         condition: service_healthy

@@ -47,15 +47,27 @@ def get_notifications(request):
     
     return Response(serializer.data)
 
+def _job_response(job, produced, day):
+    """Outcome of an on-demand job: 200 when it produced its output for the
+    forecast day, 422 when it was skipped or failed (details in the server log)."""
+    body = {"job": job, "forecast_day": day.isoformat(), "produced": bool(produced)}
+    if produced:
+        return Response(body, status=200)
+    body["error"] = "The job produced no output for the forecast day (missing input data or a job error; see the server log)."
+    return Response(body, status=422)
+
+
 @api_view(['POST'])
 @permission_classes([IsAuthenticated, IsOperatorOrDeveloper])
 def trigger_day_ahead_load_forecast(request):
     """
-    Triggering manually the day_ahead_total_load_forecast cronjob.
+    Triggering manually the day_ahead_total_load_forecast cronjob. The response
+    states whether a forecast was produced: 200 when it was, 422 when the job was
+    skipped for missing inputs or failed, so an approved execution reports its
+    real outcome.
     """
-
-    day_ahead_total_load_forecast()
-    return Response(data="Cronjob finished. Check logs for more information. \n")
+    produced, day = day_ahead_total_load_forecast()
+    return _job_response("day_ahead_total_load_forecast", produced, day)
 
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
@@ -134,11 +146,11 @@ def fetch_notification_details(request):
 @permission_classes([IsAuthenticated, IsOperatorOrDeveloper])
 def trigger_security_classification_forecast(request):
     """
-    Triggering manually the day_ahead_n1_security_classification cronjob.
+    Triggering manually the day_ahead_n1_security_classification cronjob, with the
+    same outcome reporting as the load-forecast trigger.
     """
-
-    day_ahead_n1_security_classification()
-    return Response(data="Cronjob finished. Check logs for more information. \n")
+    produced, day = day_ahead_n1_security_classification()
+    return _job_response("day_ahead_n1_security_classification", produced, day)
 
 @api_view(['POST'])
 @permission_classes([IsAuthenticated, IsOperatorOrDeveloper])

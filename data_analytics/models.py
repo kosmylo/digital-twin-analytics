@@ -187,7 +187,7 @@ class IptoUnitProduction(models.Model):
 
     class Meta:
         managed = False
-        db_table = 'ipto_unit_production'
+        db_table = 'ipto_unit_production_and_system_facts'
 
 
 class IptoWeekAheadLoadForecast(models.Model):

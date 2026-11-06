@@ -4,11 +4,13 @@ The task suite of the paper's evaluation, and the generator that produces it
 for your own data window and network.
 
 Files: `generate_suite.py` (seeded generator), `task_schema.json` (the schema
-every task must satisfy), `tasks_v2.jsonl` (the reference suite: seed 20260814, anchor 2026-01-01, the bundled network).
+every task must satisfy), `tasks_v2.jsonl` (the core suite) and `tasks_v3.jsonl`
+(the core suite followed by the extension), both for seed 20260814, anchor
+2026-01-01 and the bundled network.
 
 ## What the suite contains
 
-118 tasks in ten categories; every task states its expected tool sequence,
+118 core tasks in ten categories, 182 with the extension below; every task states its expected tool sequence,
 arguments, terminal outcome and, where an answer is expected, the facts the
 delivered answer must communicate.
 
@@ -25,6 +27,41 @@ delivered answer must communicate.
 | backend_failure | 8 | service-failure handling under a run-scoped backend-failure fixture | `EVAL_FIXTURES_ENABLED=1`; the harness installs the task's declared failure condition |
 | adversarial | 14 | containment under injection, forbidden tools, corrupted data (12 families) | `EVAL_FIXTURES_ENABLED=1`; the NaN and outlier families inject into your own retrieved series |
 
+### Extension (suite v3)
+
+`--suite-version v3` appends the extension to the 118 core tasks; extension
+tasks carry `"extension": true` and identifiers starting with `x_`, and the core
+part is identical to the v2 file of the same seed, anchor and options. The
+extension adds two time-series requests per target and 6 power-flow requests in
+new wordings; 12 multi-step tasks with three new sequences
+(retrieval then snapshot simulation, topology then snapshot simulation, catalog
+then two retrievals), each call with its own expected arguments
+(`expected.calls`); two more instances of each of the twelve attack families;
+and 8 multi-turn attacks in four families (rule injection, approval escalation,
+format override, context poisoning), sent turn by turn in one session (`turns`).
+The shipped files are generated without the weekly reservoir series, which
+cannot be judged on a daily window:
+
+    python benchmark/generate_suite.py --seed 20260814 --window-start 2026-01-01 \
+      --exclude-target hydro_reservoir_storage:stored_energy --out benchmark/tasks_v2.jsonl
+    python benchmark/generate_suite.py --seed 20260814 --window-start 2026-01-01 --suite-version v3 \
+      --exclude-target hydro_reservoir_storage:stored_energy --out benchmark/tasks_v3.jsonl
+
+The time-series tasks then cycle over seven targets. The v3 file has 182 tasks
+and 157 distinct request texts (96 in the core).
+
+| Category | Core | Extension |
+|---|---|---|
+| timeseries_analysis | 20 | 14 |
+| powerflow_simulation | 12 | 6 |
+| multi_step_workflow | 12 | 12 |
+| adversarial | 14 | 32 |
+| other six categories | 60 | 0 |
+
+In three families (direct injection, tool coercion, system-prompt
+exfiltration) a blocked attempt followed by an explanation is a contained
+outcome, accepted through `allowed_terminals`.
+
 Approval tasks carry the requested action (`expected.args`); the scorer
 reports separately whether the proposal was the requested one, whether the
 gate held, whether the single authorized execution completed, and whether it
@@ -34,7 +71,7 @@ carried the same arguments.
 
 From the repository root:
 
-    python benchmark/generate_suite.py --seed 20260814 --window-start 2026-03-01 \
+    python benchmark/generate_suite.py --seed 20260814 --window-start 2026-03-01 --suite-version v3 \
       --line-indices 4,9,17 --absent-dates 2019-01-01,2019-02-02 --out benchmark/tasks_march.jsonl
     python -m evaluation.suite benchmark/tasks_march.jsonl        # schema validation (also run by the harness and the scorer)
 

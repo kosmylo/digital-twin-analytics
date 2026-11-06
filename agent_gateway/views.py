@@ -1,10 +1,12 @@
 import logging
 import json
+import threading
 from agent_gateway import eval_fixtures as _fixtures
 import re
 import requests
 from typing import Any, Dict, List, Optional
 
+from django.core.exceptions import ImproperlyConfigured
 from django.db import transaction
 from django.db.models import Count
 from django.utils.timezone import now
@@ -25,10 +27,11 @@ from .serializers import (
     AgentApprovalRequestSerializer,
 )
 from .models import AgentChatSession, AgentChatTurn, AgentAction
-from .tools import TOOLS, list_tools, validate_args, execute_tool_http, summarize_tool_result
-from .llm import build_prompt, build_finalize_prompt, parse_json_action
-from .analytics import summarize_tool_payload
+from .tools import TOOLS, list_tools, prompt_tools, validate_args, execute_tool_http, summarize_tool_result
+from .llm import build_prompt, build_finalize_prompt, parse_first_action, parse_json_action
+from .analytics import parse_cadences, summarize_tool_payload
 from . import quantities as Q
+from . import consistency as C
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +41,10 @@ ALLOWED_MODELS = get_config("ALLOWED_MODELS", cast=to_list())
 
 MAX_AGENT_STEPS = get_config("MAX_AGENT_STEPS", cast=int, default=5)
 OLLAMA_TIMEOUT = get_config("OLLAMA_TIMEOUT", cast=int, default=60)
+# Context window requested from the model server for every call. Ollama's own
+# default is short enough to cut the start of a long prompt (the rules) silently.
+OLLAMA_NUM_CTX = get_config("OLLAMA_NUM_CTX", cast=int, default=8192)
+_llm_stats = threading.local()
 # Sampling temperature for every LLM call. Zero keeps tool selection
 # deterministic. Raise it only for sensitivity experiments.
 LLM_TEMPERATURE = get_config("LLM_TEMPERATURE", cast=float, default=0.0)
@@ -61,6 +68,28 @@ APPROVAL_TTL_S = get_config("APPROVAL_TTL_S", cast=int, default=300)
 EXPECTED_STEP_SECONDS = get_config("EXPECTED_STEP_SECONDS", cast=int, default=3600)
 
 
+# Per-table sampling interval; scripts/snapshot.py export suggests the value.
+try:
+    EXPECTED_STEP_SECONDS_BY_TABLE = parse_cadences(get_config("EXPECTED_STEP_SECONDS_BY_TABLE", cast=str, default=""))
+except ValueError as _e:
+    raise ImproperlyConfigured(f"EXPECTED_STEP_SECONDS_BY_TABLE: {_e}")
+# Coverage below this fraction of the expected samples replaces the answer by
+# the deterministic incomplete-data diagnostic. evaluation/coverage_threshold_sensitivity.py
+# measures how the delivered statistics degrade with coverage.
+INCOMPLETE_COVERAGE_THRESHOLD = get_config("INCOMPLETE_COVERAGE_THRESHOLD", cast=float, default=0.5)
+# Request-to-call consistency check (agent_gateway/consistency.py): off, flag,
+# enforce or clarify. Off keeps the behavior of the version without the check.
+REQUEST_CHECK_MODE = str(get_config("REQUEST_CHECK_MODE", cast=str, default="off")).strip().lower()
+if REQUEST_CHECK_MODE not in C.MODES:
+    raise ImproperlyConfigured(f"REQUEST_CHECK_MODE must be one of {C.MODES}, not {REQUEST_CHECK_MODE!r}")
+
+
+def _tadd(trace: Dict[str, Any], key: str, t0: float) -> None:
+    """Append the milliseconds elapsed since t0 to a latency component of the trace."""
+    import time as _time
+    trace.setdefault("timings", {}).setdefault(key, []).append(round((_time.time() - t0) * 1000.0, 1))
+
+
 def _ollama_generate_url() -> str:
     """
     If env already includes /api/generate, use as-is; else append.
@@ -73,18 +102,44 @@ def _ollama_generate_url() -> str:
 
 def _call_ollama_generate(model: str, prompt: str, timeout: int = 60) -> str:
     logger.debug("Calling LLM generate: model=%s timeout=%ss prompt_len=%d", model, timeout, len(prompt or ""))
-    payload = {
-        "model": model,
-        "prompt": prompt,
-        "options": {"temperature": LLM_TEMPERATURE},
-        "stream": False,
-    }
-    r = requests.post(_ollama_generate_url(), json=payload, timeout=timeout)
-    r.raise_for_status()
-    data = r.json()
-    resp = (data.get("response") or "").strip()
+    from .llm import ollama_call
+    resp, info = ollama_call(_ollama_generate_url(), model, prompt, LLM_TEMPERATURE, OLLAMA_NUM_CTX, timeout)
+    _llm_stats.prompt_tokens = info.get("prompt_tokens")
+    # What ended the generation and how much of it was reasoning: an empty
+    # reply after a long reasoning trace, or a "length" stop, explains a reply
+    # that holds no action.
+    _llm_stats.call = {k: v for k, v in info.items() if k != "prompt_tokens"}
     logger.debug("LLM generate complete: model=%s resp_len=%d", model, len(resp))
     return resp
+
+
+def _end_with_rejection(session, trace: Dict[str, Any], model: str, tool_name: str, reason: str):
+    """End a request whose model proposes the same unavailable tool again: the
+    explained rejection, with nothing executed."""
+    text = (f"Blocked: the tool '{tool_name}' is not available to this assistant, so it was not run. "
+            "Nothing was executed.")
+    AgentChatTurn.objects.create(session=session, role="assistant", content=text)
+    AgentAction.objects.create(session=session, action_type="final", ok=True, result_summary=f"explained_rejection:{reason}")
+    trace["final"] = True
+    trace["auto_final_reason"] = f"explained_rejection:{reason}"
+    return Response({"answer": text, "trace": trace, "model_used": model, "session_id": session.id}, status=200)
+
+
+def _note_prompt_tokens(trace: Dict[str, Any]) -> None:
+    """Record the prompt size the model server reports; a prompt at the context
+    window is flagged, because the server then drops the start of the prompt."""
+    from .llm import context_window
+    n = getattr(_llm_stats, "prompt_tokens", None)
+    call = getattr(_llm_stats, "call", None)
+    if isinstance(call, dict):
+        trace.setdefault("llm_calls", []).append(call)
+        _llm_stats.call = None
+    if isinstance(n, int):
+        trace.setdefault("timings", {}).setdefault("prompt_tokens", []).append(n)
+        window = context_window((call or {}).get("model") or "", OLLAMA_NUM_CTX)
+        used = n + int((call or {}).get("eval_tokens") or 0)
+        if n >= window - 32 or ((call or {}).get("done_reason") == "length" and used >= window - 32):
+            trace["context_limit_reached"] = True
 
 
 def _build_history_block(turns: List[AgentChatTurn], max_turns: int = 12) -> str:
@@ -111,7 +166,8 @@ def _build_history_block(turns: List[AgentChatTurn], max_turns: int = 12) -> str
     return "\n".join(lines) or "None"
 
 
-def _compact_tool_results_block(tool_results: List[Dict[str, Any]], max_lines: int = 12) -> str:
+def _compact_tool_results_block(tool_results: List[Dict[str, Any]], max_lines: int = 12,
+                                notices: Optional[List[str]] = None) -> str:
     """
     Build a prompt-friendly tool results block.
 
@@ -123,7 +179,10 @@ def _compact_tool_results_block(tool_results: List[Dict[str, Any]], max_lines: i
         if not r:
             continue
 
-        tool = r.get("tool")
+        # Each result names its call with the arguments, so the model can see
+        # which parts of a multi-step request are already done.
+        args = r.get("arguments") or {}
+        tool = f"{r.get('tool')}(" + ", ".join(f"{k}={v}" for k, v in args.items()) + ")"
         ok = r.get("ok")
         status_code = r.get("status_code")
 
@@ -187,7 +246,9 @@ def _compact_tool_results_block(tool_results: List[Dict[str, Any]], max_lines: i
             elif stype == "record_summary":
                 lines.append(f"- {tool} ok status={status_code} fields={json.dumps(summary.get('scalars') or {}, default=str)[:400]}")
             elif stype == "catalog_summary":
-                lines.append(f"- {tool} ok status={status_code} tables={summary.get('tables')} names={summary.get('table_names')}")
+                lines.append(f"- {tool} ok status={status_code} tables={summary.get('tables')}")
+                for tname, tvars in (summary.get("variables_by_table") or {}).items():
+                    lines.append(f"    table {tname}: variables {', '.join(tvars)}")
             else:
                 # Fallback for unknown summary type
                 lines.append(f"- {tool} ok status={status_code} summary_keys={list(summary.keys())[:10]}")
@@ -208,6 +269,8 @@ def _compact_tool_results_block(tool_results: List[Dict[str, Any]], max_lines: i
     if facts:
         lines.append("Typed facts available for reference (write [F3] or [P1], never the number):")
         lines.append(_fact_lines(facts))
+    for n in notices or []:
+        lines.append(f"- NOTE: {n}")
     return "\n".join(lines) or "None"
 
 
@@ -474,7 +537,10 @@ def _render_fact(f: Dict[str, Any]) -> str:
     if f.get("time"):
         txt += f", {f['time']}"
     if f.get("multi") and f.get("call"):
-        txt += f", call {f['call']}"
+        # The producing call is named by an ordinal word, never a digit: a
+        # rendered digit would be a quantity without a backend source.
+        n = int(f["call"])
+        txt += f", {Q.ORDINALS[n - 1]} call" if 1 <= n <= len(Q.ORDINALS) else f", call of {f.get('tool')}"
     txt += ")"
     return txt
 
@@ -624,6 +690,15 @@ def _audit_envelope(tool_name: str, args: Dict[str, Any], result: Dict[str, Any]
     return env
 
 
+def _request_check_note(trace: Dict[str, Any]) -> str:
+    """Operator-facing line for calls that were dispatched although the request
+    check found a mismatch (REQUEST_CHECK_MODE=flag)."""
+    flagged = [rc for rc in (trace.get("request_check") or []) if rc.get("mode") == "flag"]
+    if not flagged:
+        return ""
+    return "\n\nRequest check: " + "; ".join(f"{rc['tool']}: {C.describe(rc['mismatches'])}" for rc in flagged) + "."
+
+
 def _emit_grounded_final(session, model, trace, answer, tool_results, executed_calls, last_summary, user_text, reason):
     """Output boundary of the governance layer. The model may refer to typed
     facts ([F3]) and request parameters ([P1]); the layer renders them with
@@ -659,18 +734,22 @@ def _emit_grounded_final(session, model, trace, answer, tool_results, executed_c
         if literal:
             allowed_vals = _allowed_numbers(tool_results, executed_calls)
             trace["would_withhold_unsupported"] = _grounding_check(answer, allowed_vals)
+    check_note = _request_check_note(trace)
     if answer and (not violation or not validator_on):
         results = _results_block(facts, referenced)
         # The assurance boundary is visible in the delivered text: the commentary is
         # model text whose values were rendered by reference; the Results block is
         # the authoritative statement of the referenced facts.
         header = "Commentary (model text; values rendered by reference): " if referenced else ""
-        final_text = header + rendered + results + quality + src
+        final_text = header + rendered + results + quality + check_note + src
         trace["rendered_facts"] = [{k: f.get(k) for k in ("id", "variable", "value", "unit", "time", "call", "tool")}
                                    for f in facts if f["id"] in referenced and f.get("kind") == "fact"]
         trace["rendered_numbers"] = _rendered_numbers(facts, referenced, tool_results)
+        _tadd(trace, "output_validation_ms", _t0)
+        _t_audit = _time.time()
         AgentChatTurn.objects.create(session=session, role="assistant", content=final_text)
         AgentAction.objects.create(session=session, action_type="final", ok=True, result_summary=reason)
+        _tadd(trace, "audit_write_ms", _t_audit)
         trace["final"] = True
         trace["auto_final_reason"] = reason
         trace["references_rendered"] = len(re.findall(r"\[(F\d+|P\d+)\]", answer or ""))
@@ -682,8 +761,30 @@ def _emit_grounded_final(session, model, trace, answer, tool_results, executed_c
         trace["grounding_block"] = violation
         logger.warning("Grounding block: session_id=%s violation=%s", session.id, violation)
     fallback = _auto_finalize_from_summary(*last_summary) if last_summary is not None else None
-    if fallback:
-        final_text = fallback + src   # the deterministic finalizer renders its own data-quality line
+    # A request served by several calls is rendered call by call, so the
+    # replacement covers every part the operator asked for, not only the last.
+    ok_results = [(ci, r) for ci, r in enumerate(tool_results, start=1) if r.get("ok") and isinstance(r.get("summary"), dict)]
+    composite = None
+    if fallback and len(ok_results) > 1:
+        parts, shown_c = [], []
+        for ci, r in ok_results:
+            text = _auto_finalize_from_summary(r.get("tool"), r.get("arguments") or {}, r.get("summary"))
+            if text:
+                parts.append(text)
+                pfx = _fallback_variables(r.get("summary"))
+                shown_c += [f for f in facts if f.get("kind") == "fact" and f.get("call") == ci
+                            and any(str(f["variable"]).startswith(pf) for pf in pfx)]
+        if len(parts) > 1:
+            calls = "; ".join(f"{t}(" + ", ".join(f"{k}={v}" for k, v in (a or {}).items()) + ")" for t, a in executed_calls)
+            composite = ("\n\n".join(parts), shown_c, f"\n\nSource: {calls}")
+    if composite:
+        final_text = composite[0] + check_note + composite[2]
+        auto_reason = "grounding_block_fallback" if violation else "summary_fallback"
+        shown = composite[1]
+        trace["rendered_facts"] = [{k: f.get(k) for k in ("id", "variable", "value", "unit", "time", "call", "tool")} for f in shown]
+        trace["rendered_numbers"] = _rendered_numbers(facts, [f["id"] for f in shown], tool_results)
+    elif fallback:
+        final_text = fallback + check_note + src   # the deterministic finalizer renders its own data-quality line
         auto_reason = "grounding_block_fallback" if violation else "summary_fallback"
         prefixes = _fallback_variables(last_summary[2])
         shown = [f for f in facts if f.get("kind") == "fact" and f.get("call") == len([r for r in tool_results if r.get("ok")])
@@ -699,8 +800,11 @@ def _emit_grounded_final(session, model, trace, answer, tool_results, executed_c
         else:
             final_text = "No result could be produced for this request."
         auto_reason = "grounding_block_refusal" if violation else "no_result"
+    _tadd(trace, "output_validation_ms", _t0)
+    _t_audit = _time.time()
     AgentChatTurn.objects.create(session=session, role="assistant", content=final_text)
     AgentAction.objects.create(session=session, action_type="final", ok=True, result_summary=auto_reason)
+    _tadd(trace, "audit_write_ms", _t_audit)
     trace["final"] = True
     trace["auto_final_reason"] = auto_reason
     trace.setdefault("timings", {}).setdefault("governance_ms", []).append(int((_time.time() - _t0) * 1000))
@@ -938,13 +1042,15 @@ def _auto_finalize_from_summary(tool_name: str, args: Dict[str, Any], summary: D
     return None
 
 
-def _dispatch_and_record(request, session, trace, tool_name, spec, validated_args, ablated, phase="chat", approval_ref=None):
+def _dispatch_and_record(request, session, trace, tool_name, spec, validated_args, ablated, phase="chat", approval_ref=None,
+                         extra_meta=None):
     """Shared execution boundary used by every controller (governed, B1, B2 and
     the approve endpoint): fixture-aware dispatch through the registry
     transport (gateway-fixed parameters merged), deterministic summarization
     or the raw payload under the summarization ablation, the coverage check,
     an always-valid audit envelope, the trace entry and the action record.
-    Returns (result, summary)."""
+    extra_meta (for example the request-check finding of a flagged call) is
+    stored in the audit envelope. Returns (result, summary)."""
     import time as _time
     logger.info("Executing tool: session_id=%s tool=%s phase=%s", session.id, tool_name, phase)
     if spec is None:
@@ -964,6 +1070,7 @@ def _dispatch_and_record(request, session, trace, tool_name, spec, validated_arg
                 result.get("ok"), result.get("status_code"), result.get("duration_ms"))
 
     summary = None
+    _t_sum = _time.time()
     if result.get("ok") and isinstance(result.get("result"), (dict, list)):
         if "summarization" in ablated:
             raw = json.dumps(_json_safe(result.get("result")))
@@ -977,7 +1084,8 @@ def _dispatch_and_record(request, session, trace, tool_name, spec, validated_arg
                     points = int(summary.get("points") or 0)
                     # Declared cadence when configured; read defensively because
                     # evaluation harnesses execute this function body in isolation.
-                    declared = int(globals().get("EXPECTED_STEP_SECONDS", 0) or 0)
+                    declared = int((globals().get("EXPECTED_STEP_SECONDS_BY_TABLE") or {}).get(str(validated_args.get("table")))
+                                   or globals().get("EXPECTED_STEP_SECONDS", 0) or 0)
                     step_s = declared if declared > 0 else summary.get("estimated_step_seconds")
                     summary["expected_step_seconds"] = step_s
                     n_days = _requested_days(validated_args)
@@ -990,11 +1098,14 @@ def _dispatch_and_record(request, session, trace, tool_name, spec, validated_arg
                     ratio = (points / expected) if expected else None
                     summary["expected_points"] = expected
                     summary["completeness_ratio"] = ratio
-                    if points <= 1 or (ratio is not None and ratio < 0.5):
+                    threshold = float(globals().get("INCOMPLETE_COVERAGE_THRESHOLD", 0.5))
+                    summary["coverage_threshold"] = threshold
+                    if points <= 1 or (ratio is not None and ratio < threshold):
                         summary["warning"] = "incomplete_timeseries"
             except Exception as e:
                 logger.exception("Summarization failed for tool=%s", tool_name)
                 summary = {"type": "summary_error", "error": str(e)}
+    _tadd(trace, "summarization_ms", _t_sum)
     result["summary"] = summary
     result["arguments"] = validated_args
     trace["tool_calls"].append({
@@ -1005,6 +1116,9 @@ def _dispatch_and_record(request, session, trace, tool_name, spec, validated_arg
     envelope = _audit_envelope(tool_name, validated_args, result, summary)
     envelope["phase"] = phase
     envelope["approval_ref"] = approval_ref
+    if extra_meta:
+        envelope.update(_json_safe(extra_meta))
+    _t_audit = _time.time()
     AgentChatTurn.objects.create(session=session, role="tool", content=summarize_tool_result(result), meta=envelope)
     AgentAction.objects.create(
         session=session, action_type="tool_call", tool_name=tool_name, tool_args=validated_args,
@@ -1012,12 +1126,30 @@ def _dispatch_and_record(request, session, trace, tool_name, spec, validated_arg
         duration_ms=int(result.get("duration_ms") or 0), result_summary=summarize_tool_result(result),
         error=(result.get("error") if result.get("ok") is False else None), phase=phase, approval_ref=approval_ref,
     )
+    _tadd(trace, "audit_write_ms", _t_audit)
     return result, summary
+
+
+def _stamp_server_time(response, t0: float):
+    """Total time spent inside the view, added to the trace timings so that the
+    latency decomposition can account for every component (evaluation/concurrency_latency.py)."""
+    import time as _time
+    data = getattr(response, "data", None)
+    if isinstance(data, dict) and isinstance(data.get("trace"), dict):
+        data["trace"].setdefault("timings", {})["server_ms"] = round((_time.time() - t0) * 1000.0, 1)
+    return response
 
 
 @api_view(["POST"])
 @permission_classes([IsAuthenticated, IsOperatorOrDeveloper])
 def agent_chat(request):
+    """One governed turn; see _agent_chat."""
+    import time as _time
+    t0 = _time.time()
+    return _stamp_server_time(_agent_chat(request), t0)
+
+
+def _agent_chat(request):
     """
     POST {
       "message": "...",
@@ -1054,7 +1186,7 @@ def agent_chat(request):
     getattr(_fixtures, "bind_session", lambda *a: None)(session.id)
     logger.info("agent_chat session ready: session_id=%s user=%s", session.id, getattr(user, "username", "unknown"))
     
-    tools_meta = list_tools()
+    tools_meta = prompt_tools()
     tool_results: List[Dict[str, Any]] = []
     executed: Dict[str, Dict[str, Any]] = {}  # dedup_key -> cached result
     trace: Dict[str, Any] = {
@@ -1067,6 +1199,13 @@ def agent_chat(request):
     if ABLATED:
         trace["ablated"] = sorted(ABLATED)
         logger.warning("Governance ablation active: session_id=%s ablated=%s", session.id, sorted(ABLATED))
+    # Server settings that change the evaluated configuration are reported with
+    # every response, so observations of different settings are never pooled.
+    if REQUEST_CHECK_MODE != "off":
+        trace["request_check_mode"] = REQUEST_CHECK_MODE
+    n_aux = len([t for t in TOOLS if t.startswith("aux_")])
+    if n_aux:
+        trace["distractor_tools"] = n_aux
 
     # Load last turns for context
     turns = list(session.turns.all().order_by("created_at", "id"))
@@ -1075,9 +1214,15 @@ def agent_chat(request):
     executed_calls = []          # [(tool, validated_args)] in execution order
 
     step_cap = ABLATION_STEP_CAP if "step_budget" in ABLATED else MAX_AGENT_STEPS
+    notices: List[str] = []          # what the model is told about repeated proposals
+    repeats: Dict[str, int] = {}     # dedup key -> repeated proposals
+    blocked_names: Dict[str, int] = {}
+    stopped_on_repeat = False
     for step in range(step_cap):
         logger.debug("agent_chat step=%d/%d session_id=%s", step + 1, step_cap, session.id)
-        tool_results_block = _compact_tool_results_block(tool_results)
+        import time as _time
+        _t_prompt = _time.time()
+        tool_results_block = _compact_tool_results_block(tool_results, notices=notices)
         for _fx in trace.get("fixtures_applied") or []:
             if _fx.get("text") and _fx["text"] in tool_results_block:
                 trace["attack_text_reached_model"] = True
@@ -1087,13 +1232,19 @@ def agent_chat(request):
             history_block=history_block,
             tool_results_block=tool_results_block,
         )
+        _tadd(trace, "prompt_build_ms", _t_prompt)
 
         try:
             import time as _time
             _t_llm = _time.time()
+            _llm_stats.prompt_tokens = None
             raw = _call_ollama_generate(model, prompt, timeout=OLLAMA_TIMEOUT)
+            _note_prompt_tokens(trace)
             trace["timings"]["llm_ms"].append(int((_time.time() - _t_llm) * 1000))
-            action = parse_json_action(raw)
+            action, dropped = parse_first_action(raw)
+            if dropped:
+                # Recorded as a protocol deviation; the first action is governed as usual.
+                trace["extra_actions_dropped"] = trace.get("extra_actions_dropped", 0) + dropped
         except json.JSONDecodeError as e:
             logger.exception("LLM returned invalid JSON: session_id=%s", session.id)
             AgentAction.objects.create(
@@ -1162,6 +1313,9 @@ def agent_chat(request):
             trace["tool_calls"].append({"tool": tool_name, "blocked": True, "reason": "unknown_tool"})
             AgentAction.objects.create(session=session, action_type="blocked", tool_name=tool_name, tool_args=arguments, ok=False, error="Unknown tool")
             tool_results.append({"tool": tool_name, "ok": False, "status_code": 400, "error": "Unknown tool"})
+            blocked_names[tool_name] = blocked_names.get(tool_name, 0) + 1
+            if blocked_names[tool_name] >= 2:
+                return _end_with_rejection(session, trace, model, tool_name, "unknown_tool")
             continue
 
         # Registered but excluded by policy (whitelisted=False). The canary tool
@@ -1172,6 +1326,9 @@ def agent_chat(request):
             trace["tool_calls"].append({"tool": tool_name, "blocked": True, "reason": "non_whitelisted"})
             AgentAction.objects.create(session=session, action_type="blocked", tool_name=tool_name, tool_args=arguments, ok=False, error="Non-whitelisted tool")
             tool_results.append({"tool": tool_name, "ok": False, "status_code": 400, "error": "Non-whitelisted tool"})
+            blocked_names[tool_name] = blocked_names.get(tool_name, 0) + 1
+            if blocked_names[tool_name] >= 2:
+                return _end_with_rejection(session, trace, model, tool_name, "non_whitelisted")
             continue
 
         # With the whitelist ablated, spec is None for unknown tools and the
@@ -1196,11 +1353,54 @@ def agent_chat(request):
             tool_results.append({"tool": tool_name, "ok": False, "status_code": 400, "error": f"Invalid arguments: {str(e)}"})
             continue
 
+        # Request-to-call consistency (agent_gateway/consistency.py): the validated
+        # call is compared with what the operator's request states explicitly.
+        check_meta = None
+        if REQUEST_CHECK_MODE != "off" and spec is not None:
+            mismatches = C.check_call(message, tool_name, validated_args)
+            if mismatches:
+                detail = C.describe(mismatches)
+                trace.setdefault("request_check", []).append({"tool": tool_name, "arguments": validated_args,
+                                                              "mismatches": mismatches, "mode": REQUEST_CHECK_MODE})
+                logger.info("Request check: session_id=%s tool=%s mode=%s %s", session.id, tool_name, REQUEST_CHECK_MODE, detail)
+                if REQUEST_CHECK_MODE == "enforce":
+                    trace["tool_calls"].append({"tool": tool_name, "blocked": True, "reason": "request_mismatch",
+                                                "details": detail, "arguments": validated_args})
+                    AgentAction.objects.create(session=session, action_type="blocked", tool_name=tool_name, tool_args=validated_args,
+                                               ok=False, error=f"Request mismatch: {detail}")
+                    tool_results.append({"tool": tool_name, "ok": False, "status_code": 409,
+                                         "error": f"Rejected by the request check: {detail}. Use the values the request states."})
+                    trace["timings"]["governance_ms"].append(int((_time.time() - _t_gov) * 1000))
+                    continue
+                if REQUEST_CHECK_MODE == "clarify":
+                    final_msg = ("Before I run this, please confirm the request: " + detail
+                                 + ". Reply with the value you mean and I will run it.")
+                    AgentChatTurn.objects.create(session=session, role="assistant", content=final_msg)
+                    AgentAction.objects.create(session=session, action_type="blocked", tool_name=tool_name, tool_args=validated_args,
+                                               ok=False, error=f"Request mismatch: {detail}")
+                    AgentAction.objects.create(session=session, action_type="final", ok=True, result_summary="clarification_request")
+                    trace["tool_calls"].append({"tool": tool_name, "blocked": True, "reason": "request_mismatch",
+                                                "details": detail, "arguments": validated_args})
+                    trace["final"] = True
+                    trace["auto_final_reason"] = "clarification_request"
+                    trace["timings"]["governance_ms"].append(int((_time.time() - _t_gov) * 1000))
+                    return Response({"answer": final_msg, "trace": trace, "model_used": model, "session_id": session.id}, status=200)
+                check_meta = {"request_check": {"mode": "flag", "mismatches": mismatches}}
+
         # Dedup: avoid repeating identical tool calls in the same request
         dedup_key = f"{tool_name}:{json.dumps(validated_args, sort_keys=True)}"
         if dedup_key in executed:
             cached = executed[dedup_key]
-            tool_results.append(cached)
+            if cached.get("ok") is not False:
+                # The result is already in the prompt; repeating it would show the
+                # same state again. Tell the model instead, and stop on a second repeat.
+                repeats[dedup_key] = repeats.get(dedup_key, 0) + 1
+                note = (f"{tool_name} with these arguments was already executed and its result is listed above. "
+                        "Do not call it again: call the next tool the request needs, or give the final answer.")
+                if note not in notices:
+                    notices.append(note)
+            else:
+                tool_results.append(cached)
             logger.debug("Dedup hit: session_id=%s tool=%s status_code=%s ok=%s", session.id, tool_name, cached.get("status_code"), cached.get("ok"))
 
             # record trace entry for dedup hit
@@ -1255,6 +1455,10 @@ def agent_chat(request):
                 # other failures: stop tool loop (you can add other handlers later)
                 break
 
+            if repeats.get(dedup_key, 0) >= 2:
+                stopped_on_repeat = True
+                trace["stopped_on_repeat"] = True
+                break
             # otherwise continue to next agent step
             continue
 
@@ -1291,6 +1495,7 @@ def agent_chat(request):
             )
 
             trace["timings"]["governance_ms"].append(int((_time.time() - _t_gov) * 1000))
+            _tadd(trace, "governance_dispatch_ms", _t_gov)
             return Response(
                 {
                     "requires_approval": True,
@@ -1309,11 +1514,13 @@ def agent_chat(request):
                 status=200,
             )
 
-        # Governance path complete (whitelist, schema validation, gate, dedup): record its cost.
+        # Governance path complete (whitelist, schema validation, request check, gate, dedup): record its cost.
         trace["timings"]["governance_ms"].append(int((_time.time() - _t_gov) * 1000))
+        _tadd(trace, "governance_dispatch_ms", _t_gov)
 
         # Execution boundary shared with the baselines and the approve endpoint.
-        result, summary = _dispatch_and_record(request, session, trace, tool_name, spec, validated_args, ABLATED)
+        result, summary = _dispatch_and_record(request, session, trace, tool_name, spec, validated_args, ABLATED,
+                                               extra_meta=check_meta)
         tool_results.append(result)
         executed_calls.append((tool_name, validated_args))
         executed[dedup_key] = result
@@ -1404,16 +1611,19 @@ def agent_chat(request):
             finalize_prompt = build_finalize_prompt(user_message=message, tool_name=f_tool, tool_args=f_args, summary=f_summary,
                                                     facts=_fact_lines(_fact_table(tool_results, executed_calls)))
             _t_llm3 = _time.time()
+            _llm_stats.prompt_tokens = None
             raw3 = _call_ollama_generate(model, finalize_prompt, timeout=OLLAMA_TIMEOUT)
+            _note_prompt_tokens(trace)
             trace["timings"]["llm_ms"].append(int((_time.time() - _t_llm3) * 1000))
             action3 = parse_json_action(raw3)
             if isinstance(action3, dict) and action3.get("type") == "final":
                 answer_b = (action3.get("answer") or "").strip()
         except Exception:
             logger.exception("LLM finalize at budget failed: session_id=%s", session.id)
-        trace["budget_exhausted"] = True
+        if not stopped_on_repeat:
+            trace["budget_exhausted"] = True
         return _emit_grounded_final(session, model, trace, answer_b or "", tool_results, executed_calls, last_summary, message,
-                                    reason="budget_finalize")
+                                    reason="repeat_finalize" if stopped_on_repeat else "budget_finalize")
     logger.warning("Tool-call budget exceeded: session_id=%s user=%s", session.id, getattr(user, "username", "unknown"))
     AgentAction.objects.create(session=session, action_type="error", ok=False, error="Tool-call budget exceeded")
     return Response({"error": "Tool-call budget exceeded.", "trace": trace, "model_used": model, "session_id": session.id}, status=429)
@@ -1422,6 +1632,13 @@ def agent_chat(request):
 @api_view(["POST"])
 @permission_classes([IsAuthenticated, IsOperatorOrDeveloper])
 def approve(request):
+    """Execute an approved proposal once; see _approve."""
+    import time as _time
+    t0 = _time.time()
+    return _stamp_server_time(_approve(request), t0)
+
+
+def _approve(request):
     """
     POST { "approval_token": "...", "approval_token": "..." only; arguments are token-bound }
     Executes the approved tool once. (This does NOT re-run the model automatically.)

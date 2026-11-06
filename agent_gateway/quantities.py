@@ -31,7 +31,7 @@ import re
 import unicodedata
 from typing import Any, Dict, List, Optional, Tuple
 
-QUANTITY_SEMANTICS_VERSION = "1.4"
+QUANTITY_SEMANTICS_VERSION = "1.6"
 
 # Numbers in any notation, optionally fused to a unit or percent sign; the
 # numeric part is captured. Letter-led tokens (p95, R2, L12) are excluded by the
@@ -439,6 +439,12 @@ def _label_patterns(variable: str, unique_statistic: bool = False) -> List[str]:
     the reference pool."""
     var = str(variable)
     pats = [re.escape(var)]
+    # A ramp is named "largest ramp-up" without its value key as often as with
+    # it; its label must consume the phrase, or "largest" would be read as a
+    # claim about the maximum.
+    for ramp in ("largest ramp-up", "largest ramp-down"):
+        if var.startswith(ramp + " of "):
+            pats.append(rf"\b{re.escape(ramp)}\b")
     if var.startswith("number of "):
         pats.append(rf"\b{re.escape(var[len('number of '):])}\b")
     for stat, words in STATISTIC_WORDS.items():
@@ -599,3 +605,27 @@ def records_presented(items: List[Dict[str, Any]], text: str) -> int:
             used.add(tm)
             n += 1
     return n
+
+
+# Zero-count statements in words ("No voltage problems or overloaded lines",
+# "no limits were violated"). A violation count of zero is often stated as an
+# absence rather than as the number 0; these patterns read such a sentence as a
+# claim that the named count is zero. Only an explicit negation within one
+# sentence counts.
+_SENT = r"[^.;!?]"
+_ZERO_VOLTAGE = re.compile(rf"\b(?:no|none of the|zero)\b{_SENT}{{0,40}}?\bvoltage\b{_SENT}{{0,40}}?\b(?:violations?|violated|problems?|issues?|limits?)\b", re.I)
+_ZERO_LOADING = re.compile(rf"\b(?:no|none of the|zero)\b{_SENT}{{0,40}}?\b(?:overloads?|overloaded|overloading|loading{_SENT}{{0,20}}?\b(?:violations?|violated|problems?|issues?|limits?))\b", re.I)
+_ZERO_ALL = re.compile(rf"\b(?:no|zero)\s+(?:limit\s+|security\s+)?violations?\b(?!{_SENT}{{0,15}}\b(?:of|in)\b)", re.I)
+
+
+def zero_count_claims(text: str) -> set:
+    """Fact-label prefixes the text states to be zero in words."""
+    out = set()
+    t = text or ""
+    if _ZERO_VOLTAGE.search(t):
+        out.add("voltage violations")
+    if _ZERO_LOADING.search(t):
+        out.add("line overloads")
+    if _ZERO_ALL.search(t):
+        out.update({"voltage violations", "line overloads"})
+    return out

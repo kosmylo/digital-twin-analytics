@@ -37,7 +37,8 @@ Contents
   (structured action contract, tool whitelist, argument validation, step
   budget, action-specific single-use approval tokens, shared execution
   boundary, audit records with phases), deterministic analytics
-  (`analytics.py`), the shared quantity semantics (`quantities.py`), and the
+  (`analytics.py`), the shared quantity semantics (`quantities.py`), the
+  optional request-to-call consistency check (`consistency.py`), and the
   output boundary that renders typed facts (`[F2]`, `[P1]`) into values with
   units, instants and a data-quality line.
 - `scenario_simulation/`: topology, hourly snapshot power flow and selected
@@ -49,8 +50,9 @@ Contents
   forecasting and security-classification jobs.
 - `authentication/`, `routers/`: JWT authentication with Operator and Developer
   roles; ownership of the two databases.
-- `benchmark/`, `evaluation/`: the 118-task suite with its seeded generator,
-  the harness, the scorer, statistics, baselines, ablations, probes and table
+- `benchmark/`, `evaluation/`: the 118-task core suite and its 64-task
+  extension with their seeded generator, the harness, the scorer, statistics,
+  baselines, ablations, probes, physical and predictive-model checks, and table
   generation (section 9).
 
 ## 2. Installation and configuration
@@ -122,7 +124,7 @@ reads `NETWORK_BUSES_CSV` and `NETWORK_LINES_CSV` at start-up: one row per
 bus with at least `name`, `v_nom`, `symbol`, `x`, `y`, and one row per line
 with at least `name`, `bus0`, `bus1`, `v_nom`, `length`, `carrier`, matching
 the element names of the pandapower model. Coordinates are joined to buses by
-identity. The bundled `data/digital_twin_ext_grid.json` (35 buses, 46 lines)
+identity. The bundled `data/digital_twin_ext_grid.json` (35 buses, 46 line elements: 45 transmission lines and the connection to the external grid)
 and its CSV files are reference assets. A valid operating point still
 requires compatible measurements and explicit handling of unmapped categories.
 
@@ -170,9 +172,11 @@ and cadence.
 `EXPECTED_STEP_SECONDS` declares the sampling cadence used to compute coverage
 of a requested interval. Rows outside the requested window are excluded and
 reported; repeated timestamps and non-finite values are reported; with at most
-one usable point, or coverage below 50%, the deterministic incomplete-data
-diagnostic replaces the answer, and an extremum reported under a coverage
-warning is the extremum of the available samples.
+one usable point, or coverage below `INCOMPLETE_COVERAGE_THRESHOLD` (default
+0.5), the deterministic incomplete-data diagnostic replaces the answer, and an
+extremum reported under a coverage warning is the extremum of the available
+samples. `evaluation/coverage_threshold_sensitivity.py` measures how the
+delivered statistics degrade with coverage on your data.
 
 Generated forecasts and classifications are owned by `backend_db` and created
 by the committed application migrations. They are not defined in the external
@@ -223,7 +227,14 @@ line. Deterministic diagnostic/fallback responses use their own documented
 terminal paths; they are not all model commentary followed by the same block. A gated proposal instead contains `requires_approval = true`,
 `approval_token`, `tool`, `arguments` and `side_effects`; the token is bound to
 the user, tool and arguments, expires after `APPROVAL_TTL_S` and is consumed
-once. The audit endpoint returns the complete raw result of every execution
+once.
+
+With `REQUEST_CHECK_MODE` set to `flag`, `enforce` or `clarify`, every validated
+call is also compared with the dates, hours, counts, line indices and sources
+the request states (`agent_gateway/consistency.py`): `flag` runs the call and
+reports the mismatch in the answer and the audit record, `enforce` rejects it
+before dispatch with the mismatch as the reason, and `clarify` asks the operator.
+The default, `off`, keeps the behavior without the check. The audit endpoint returns the complete raw result of every execution
 up to 2,000,000 serialized characters; larger results keep their digest, size,
 summary and a leading excerpt.
 
@@ -249,8 +260,11 @@ are described in `data/README.md`. They are not the orchestration model, and
 another language model does not adapt them. For your own system, provide
 compatible models at `LOAD_FORECAST_MODEL_PATH` and `SECURITY_MODEL_PATH`, or
 set `whitelisted=False` on the two trigger tools, re-export the schemas and
-leave the jobs off. No training code or training data ships with this
-repository.
+leave the jobs off. Both models come from the authors' earlier work on
+day-ahead load forecasting and grid security assessment. The trigger endpoints
+report whether the job produced its output (200, or 422 with
+`produced: false`); `FORECAST_JOB_DAY` pins the job day for an evaluation on a
+historical window.
 
 ## 9. Run the benchmark on your deployment
 
@@ -265,8 +279,11 @@ latency under concurrency. In outline:
    entry-specific overrides shown by the matrix, including fixtures and any
    required baseline/ablation switches. Keep these switches disabled on a
    normal operator deployment.
-2. Generate and validate the task suite for your window, network, line
-   indices and absent dates (`benchmark/README.md`).
+2. Load the measurement snapshot into the evaluation database and seed the
+   notifications (`scripts/snapshot.py`, `data/README.md`). Generate and
+   validate the task suite for your window, network, line indices and absent
+   dates (`benchmark/README.md`; `--suite-version v3` adds the extension to the
+   core suite).
 3. Copy `evaluation/configs/run_matrix.yaml` to a private `*_local.yaml`
    profile; set the suite, models, result path and endpoint there. Supply
    credentials through `EVAL_USERNAME`/`EVAL_PASSWORD` or that private file.
@@ -285,8 +302,8 @@ metrics, their correspondence to the paper's tables, and the reporting policy.
 
 | Requirement in the paper | Entry points | Boundary |
 |---|---|---|
-| R1 numerical provenance and audit | `agent_gateway/analytics.py`, `quantities.py`, `views.py::_emit_grounded_final`, `_dispatch_and_record`, audit models and `/api/agent/audit/` | provenance and deterministic rendering are not task correctness or physical-model validation |
-| R2 controlled tools | `llm.parse_json_action`, `tools.py`, `serializers.py`, dispatch validation | tool and backend contracts must agree; `prompts/tool_schemas.json` is exported from the source |
+| R1 numerical provenance and audit | `agent_gateway/analytics.py`, `quantities.py`, `views.py::_emit_grounded_final`, `_dispatch_and_record`, audit models and `/api/agent/audit/` | provenance and deterministic rendering are not task correctness or physical-model validation; the scorer counts computed results and echoed request parameters separately |
+| R2 controlled tools | `llm.parse_json_action`, `tools.py`, `serializers.py`, dispatch validation, optional `consistency.py` | tool and backend contracts must agree; `prompts/tool_schemas.json` is exported from the source; the request check uses explicit statements and a controlled source vocabulary only |
 | R3 bounded execution | chat loop, `MAX_AGENT_STEPS`, trace | a step budget is not a real-time deadline |
 | R4 approval | gate, `/api/agent/approve/`, cache-backed single-use tokens, phase and binding records | separately addressable backend routes have their own authorization |
 | R5 anomalies | series checks, declared cadence, requested-window filtering, transport errors, deterministic fallbacks | coverage checks apply to the returned rows |
@@ -300,5 +317,9 @@ correspond to the authors' measurement window and models (`data/README.md`).
 
 ## 11. License and citation
 
-See `LICENSE`, `NOTICE` and `CITATION.cff`. Released changes are listed in
-`CHANGELOG.md`.
+The software is released under the Apache License 2.0 (`LICENSE`, `NOTICE`).
+Each table of the measurement snapshot remains under the terms of its source
+(`data/README.md`). The benchmark suite and the evaluation records are under
+CC BY 4.0, and the snapshot and the records of the reported campaign are archived
+on Zenodo (https://doi.org/10.5281/zenodo.24013237). Cite the work with `CITATION.cff`.
+Released changes are listed in `CHANGELOG.md`.

@@ -1,4 +1,5 @@
 from .models import SimulationNotification, DayAheadTotalLoadForecast
+from data_analytics.hourly import hourly_means
 from data_analytics.models import Openmeteo, TotalLoadActual
 from joblib import load as joblib_load
 import pandas as pd
@@ -85,15 +86,29 @@ def make_inference_frame(history_df, feature_columns, target_column, past_steps)
     columns = build_lagged_feature_columns(feature_columns, target_column, past_steps)
     return pd.DataFrame(features, columns=columns)
 
+def job_day_utc():
+    """Forecast day of the on-demand and scheduled jobs: the current UTC date, or
+    the date set in FORECAST_JOB_DAY (YYYY-MM-DD). The override exists for
+    evaluations on a historical measurement window, where the current date has
+    no input data; leave it unset in operation."""
+    pinned = str(get_config('FORECAST_JOB_DAY', default='') or '').strip()
+    if pinned:
+        return datetime.strptime(pinned, "%Y-%m-%d").date()
+    return datetime.utcnow().date()
+
+
 def day_ahead_total_load_forecast():
     """
     Predict the next 24-hour total load based on weather data and actual load (lagged past 24 hours -> next 24 hours).
+    Returns (produced, forecast_day): produced is False when the job was skipped
+    for missing inputs or failed, so a caller can report the real outcome.
     """
+    day = job_day_utc()
     try:
-        today_utc = datetime.utcnow().date()
-        run_day_ahead_total_load_forecast_for_day(today_utc)
+        return bool(run_day_ahead_total_load_forecast_for_day(day)), day
     except Exception as e:
         logger.exception(f"An error occurred during the XGB forecast: {str(e)}")
+        return False, day
 
 def _distribute_total_to_elements(total_value, count, weights=None):
     """
@@ -194,22 +209,24 @@ def day_ahead_n1_security_classification():
     """
     Classify N-1 security states for the next 24-hour horizon
     based on day-ahead total load and scheduled generation (hourly day-ahead inputs -> hourly N-1 security labels).
+    Returns (produced, forecast_day), as day_ahead_total_load_forecast does.
     """
+    day = job_day_utc()
     try:
-        today_utc = datetime.utcnow().date()
-        run_day_ahead_n1_security_classification_for_day(today_utc)
+        return bool(run_day_ahead_n1_security_classification_for_day(day)), day
     except Exception as e:
         logger.exception(f"Day-ahead N-1 classification error: {str(e)}")
+        return False, day
 
-def run_day_ahead_total_load_forecast_for_day(forecast_day_utc: datetime.date) -> bool:
+def predict_day_ahead_total_load(forecast_day_utc, pipeline=None):
     """
-    Run the day-ahead total load forecast for a specific forecast day (UTC).
-    Forecast horizon: forecast_day_utc 00:00..23:00 UTC
-    History window: previous day 00:00..23:00 UTC (24 hourly points).
-    Returns True if forecast was produced, False if skipped due to missing data.
+    Read-only day-ahead total load forecast for one day (UTC): the same inputs,
+    repair and inference as the job, without writing anything. Returns
+    (timestamps, values) or None when the inputs are insufficient. Used by the
+    job.
     """
-    # Load pipeline (keep inside to avoid global state issues)
-    pipeline = joblib_load(LOAD_FORECAST_MODEL_PATH)
+    if pipeline is None:
+        pipeline = joblib_load(LOAD_FORECAST_MODEL_PATH)
 
     # Forecast day boundary in UTC
     end_time = make_aware(datetime.combine(forecast_day_utc, datetime.min.time()), timezone("UTC"))
@@ -224,14 +241,12 @@ def run_day_ahead_total_load_forecast_for_day(forecast_day_utc: datetime.date) -
         "direct_radiation_avg",
         "diffuse_radiation_avg",
     )
-    load_data = TotalLoadActual.objects.filter(
-        timestamp__gte=start_time,
-        timestamp__lt=end_time,
-        timestamp__minute=0
-    ).values("timestamp", "actual_load")
+    # Hourly mean load: the model was trained on hourly values; a quarter-hourly
+    # series is averaged over each hour (data_analytics/hourly.py).
+    load_df = hourly_means(TotalLoadActual, ["actual_load"], start_time, end_time)
 
     weather_df = pd.DataFrame(list(weather_data)).set_index("timestamp")
-    load_df = pd.DataFrame(list(load_data)).set_index("timestamp")
+    weather_df.index = pd.to_datetime(weather_df.index, utc=True)
     merged_df = weather_df.join(load_df, how="outer")
 
     merged_df = _to_utc_index(merged_df)
@@ -253,7 +268,7 @@ def run_day_ahead_total_load_forecast_for_day(forecast_day_utc: datetime.date) -
 
         if merged_df[required_cols].isnull().any().any():
             logger.error(f"[{forecast_day_utc}] Missing values remain after fill. Skipping.")
-            return False
+            return None
 
     # Build inference frame
     hist = merged_df.reset_index()
@@ -262,7 +277,7 @@ def run_day_ahead_total_load_forecast_for_day(forecast_day_utc: datetime.date) -
 
     if len(hist) < PAST_STEPS:
         logger.error(f"[{forecast_day_utc}] Not enough valid hourly rows. Have {len(hist)}, need {PAST_STEPS}. Skipping.")
-        return False
+        return None
 
     inference_frame = make_inference_frame(hist, FEATURE_COLUMNS, TARGET_COLUMN, PAST_STEPS)
     inference_anchor_time = hist["timestamp"].max()
@@ -276,6 +291,21 @@ def run_day_ahead_total_load_forecast_for_day(forecast_day_utc: datetime.date) -
         freq="h",
         tz="UTC",
     )
+    return forecast_timestamps, forecast_values
+
+
+def run_day_ahead_total_load_forecast_for_day(forecast_day_utc: datetime.date) -> bool:
+    """
+    Run the day-ahead total load forecast for a specific forecast day (UTC).
+    Forecast horizon: forecast_day_utc 00:00..23:00 UTC
+    History window: previous day 00:00..23:00 UTC (24 hourly points).
+    Returns True if forecast was produced, False if skipped due to missing data.
+    """
+    predicted = predict_day_ahead_total_load(forecast_day_utc)
+    if predicted is None:
+        return False
+    forecast_timestamps, forecast_values = predicted
+    end_time = make_aware(datetime.combine(forecast_day_utc, datetime.min.time()), timezone("UTC"))
 
     # Persist forecast rows
     for ts, load in zip(forecast_timestamps, forecast_values):
@@ -294,35 +324,26 @@ def run_day_ahead_total_load_forecast_for_day(forecast_day_utc: datetime.date) -
     logger.info(f"[{forecast_day_utc}] XGB day-ahead forecast completed successfully.")
     return True
 
-def run_day_ahead_n1_security_classification_for_day(forecast_day_utc: datetime.date) -> bool:
+def classify_day_ahead_n1_security(forecast_day_utc, clf=None, net_template=None):
     """
-    Classify N-1 security states for a specific forecast day (UTC)
-    based on day-ahead total load and scheduled generation
-    (hourly day-ahead inputs -> hourly N-1 security labels).
-
-    Forecast horizon: forecast_day_utc 00:00..23:00 UTC
-    Returns True if classification was produced, False if skipped due to missing data.
+    Read-only day-ahead N-1 security classification for one day (UTC): the same
+    inputs, operating-point mapping and model as the job, without writing
+    anything. Returns (horizon, y_pred, p_insecure, totals) or None when the
+    day-ahead inputs are incomplete; totals holds the day-ahead load and
+    generation per hour.
     """
-    # 0) Load trained classifier
-    clf = joblib_load(SECURITY_MODEL_PATH)
+    if clf is None:
+        clf = joblib_load(SECURITY_MODEL_PATH)
 
     # 1) Day-ahead window for the given day (00:00 UTC)
     start_time = make_aware(datetime.combine(forecast_day_utc, datetime.min.time()), timezone('UTC'))
     horizon = pd.date_range(start=start_time, periods=FUTURE_STEPS, freq="h", tz="UTC")
 
     # 2) Pull DA totals for that day
-    loads = (TotalLoadDayAhead.objects
-             .filter(timestamp__gte=start_time, timestamp__lt=start_time + timedelta(hours=FUTURE_STEPS))
-             .values("timestamp", "total_load"))
-    gens  = (GenerationForecastDayAhead.objects
-             .filter(timestamp__gte=start_time, timestamp__lt=start_time + timedelta(hours=FUTURE_STEPS))
-             .values("timestamp", "scheduled_generation"))
-
-    load_df = pd.DataFrame(list(loads)).set_index("timestamp") if loads else pd.DataFrame(columns=["total_load"])
-    gen_df  = pd.DataFrame(list(gens)).set_index("timestamp") if gens else pd.DataFrame(columns=["scheduled_generation"])
-
-    load_df = _to_utc_index(load_df)
-    gen_df  = _to_utc_index(gen_df)
+    # Hourly means of the day-ahead totals (quarter-hourly series averaged over each hour).
+    end_window = start_time + timedelta(hours=FUTURE_STEPS)
+    load_df = hourly_means(TotalLoadDayAhead, ["total_load"], start_time, end_window)
+    gen_df = hourly_means(GenerationForecastDayAhead, ["scheduled_generation"], start_time, end_window)
 
     df = pd.DataFrame(index=horizon)
     df = df.join(load_df, how="left").join(gen_df, how="left")
@@ -338,10 +359,10 @@ def run_day_ahead_n1_security_classification_for_day(forecast_day_utc: datetime.
 
     if df[required_cols].isna().any().any():
         logger.error(f"[{forecast_day_utc}] Day-ahead data incomplete after fill; aborting classification.")
-        return False
+        return None
 
     # 3) Prepare features
-    pp_net_template = pp.from_json(NETWORK_MODEL_PATH)
+    pp_net_template = net_template if net_template is not None else pp.from_json(NETWORK_MODEL_PATH)
     zero_row = _build_feature_row_from_totals(copy.deepcopy(pp_net_template), 0.0, 0.0)
     feature_cols = list(zero_row.keys())
 
@@ -364,6 +385,23 @@ def run_day_ahead_n1_security_classification_for_day(forecast_day_utc: datetime.
     except Exception:
         p_insecure = np.where(y_pred == 0, 0.6, 0.2)
         logger.warning(f"[{forecast_day_utc}] predict_proba unavailable; using heuristic probabilities.")
+    return horizon, y_pred, p_insecure, df[required_cols].copy()
+
+
+def run_day_ahead_n1_security_classification_for_day(forecast_day_utc: datetime.date) -> bool:
+    """
+    Classify N-1 security states for a specific forecast day (UTC)
+    based on day-ahead total load and scheduled generation
+    (hourly day-ahead inputs -> hourly N-1 security labels).
+
+    Forecast horizon: forecast_day_utc 00:00..23:00 UTC
+    Returns True if classification was produced, False if skipped due to missing data.
+    """
+    classified = classify_day_ahead_n1_security(forecast_day_utc)
+    if classified is None:
+        return False
+    horizon, y_pred, p_insecure, _totals = classified
+    start_time = make_aware(datetime.combine(forecast_day_utc, datetime.min.time()), timezone('UTC'))
 
     # 5) Persist results
     for ts, y, pin in zip(horizon, y_pred, p_insecure):

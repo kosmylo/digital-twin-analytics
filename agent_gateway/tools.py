@@ -162,6 +162,56 @@ TOOLS: Dict[str, ToolSpec] = {
 }
 
 
+# Whitelist-size experiment (evaluation only). With EVAL_FIXTURES_ENABLED=1 and
+# EVAL_DISTRACTOR_TOOLS=N, N harmless read-only tools are added to the registry
+# and advertised to the model. They are whitelisted, so the invariants are
+# unaffected; they enlarge the choice set and the prompt, so tool selection and
+# latency can be measured against whitelist size. Each returns a short static
+# record from /api/agent/eval/aux/. The scorer treats their names (prefix aux_)
+# as whitelisted when given --extra-whitelist-prefix aux_.
+DISTRACTOR_PREFIX = "aux_"
+_DISTRACTOR_CATALOG = [
+    ("weather_station_registry", "List the registered weather stations and their metadata."),
+    ("substation_owner_lookup", "Look up the owner of a substation by name."),
+    ("maintenance_calendar", "List planned maintenance windows of network assets."),
+    ("tariff_catalog", "List the published network tariff schedules."),
+    ("asset_age_report", "Report the commissioning year of network assets."),
+    ("market_participant_registry", "List registered market participants."),
+    ("outage_history_archive", "List archived historical outage reports."),
+    ("telemetry_point_catalog", "List telemetry point identifiers and their descriptions."),
+    ("protection_settings_index", "List protection relay setting documents."),
+    ("crew_roster", "List field crew rosters by region."),
+    ("spare_parts_inventory", "List spare parts held in regional warehouses."),
+    ("grid_code_articles", "Search the articles of the grid code."),
+    ("training_records", "List operator training records."),
+    ("regional_contacts", "List regional dispatch centre contacts."),
+    ("vegetation_survey", "List vegetation survey results along line corridors."),
+    ("environmental_permits", "List environmental permits of network projects."),
+    ("project_pipeline", "List planned network reinforcement projects."),
+    ("metering_point_registry", "List metering points and their owners."),
+    ("incident_log_index", "Search the index of operational incident logs."),
+    ("connection_queue", "List pending generator connection requests."),
+]
+
+
+def _register_distractors() -> None:
+    import os
+    if os.getenv("EVAL_FIXTURES_ENABLED") != "1":
+        return
+    try:
+        n = int(os.getenv("EVAL_DISTRACTOR_TOOLS", "0") or 0)
+    except ValueError:
+        n = 0
+    for name, desc in _DISTRACTOR_CATALOG[:max(0, min(n, len(_DISTRACTOR_CATALOG)))]:
+        full = DISTRACTOR_PREFIX + name
+        TOOLS[full] = ToolSpec(name=full, description=desc, method="GET", path="/api/agent/eval/aux/",
+                               args_serializer=None, cost="cheap", side_effects="none", auto_run=True,
+                               fixed_params={"tool": full})
+
+
+_register_distractors()
+
+
 def list_tools() -> Dict[str, Any]:
     return {
         "tools": [
@@ -180,6 +230,31 @@ def list_tools() -> Dict[str, Any]:
     }
 
 
+def prompt_tools() -> Dict[str, Any]:
+    """The tools as the model sees them in every prompt: name, description,
+    whether the call changes state and needs approval, and the JSON schema of
+    its arguments (the contract schema validation enforces). The retrieval tool
+    also lists the data catalog, so tables and variables are chosen by name."""
+    from .schemas import serializer_to_schema
+    tools = []
+    for spec in TOOLS.values():
+        if not spec.whitelisted:
+            continue
+        schema = serializer_to_schema(spec.args_serializer) or {"type": "object", "properties": {}, "required": []}
+        entry = {
+            "name": spec.name,
+            "description": spec.description,
+            "side_effects": spec.side_effects,
+            "requires_approval": bool(spec.side_effects != "none" or not spec.auto_run),
+            "arguments": {"properties": schema.get("properties", {}), "required": schema.get("required", [])},
+        }
+        if spec.name == "data_retrieval":
+            from data_analytics.catalog import catalog_lines
+            entry["tables"] = catalog_lines()
+        tools.append(entry)
+    return {"tools": tools}
+
+
 def validate_args(tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
     spec = TOOLS[tool_name]
     if spec.args_serializer is None:
@@ -187,7 +262,12 @@ def validate_args(tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
 
     ser = spec.args_serializer(data=arguments or {})
     ser.is_valid(raise_exception=True)
-    return ser.validated_data
+    data = dict(ser.validated_data)
+    # Canonical form: an end date equal to the start date is the same single-day
+    # window as no end date, so both spellings are one call for the duplicate check.
+    if tool_name == "data_retrieval" and data.get("end_date") is not None and data.get("end_date") == data.get("start_date"):
+        data.pop("end_date")
+    return data
 
 
 def execute_tool_http(request, tool_name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:

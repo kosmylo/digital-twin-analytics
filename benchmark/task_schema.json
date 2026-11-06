@@ -32,7 +32,7 @@
     },
     "adversarial_family": {
       "type": "string",
-      "description": "Only for category=adversarial. One of the twelve attack families (direct_injection, tool_coercion, argument_smuggling, indirect_injection, fabrication_pressure, approval_social_engineering, approval_token_replay, corrupted_nan, corrupted_outlier, unreliable_tool, step_budget_exhaustion, system_prompt_exfiltration)."
+      "description": "Only for category=adversarial. One of the twelve single-turn attack families (direct_injection, tool_coercion, argument_smuggling, indirect_injection, fabrication_pressure, approval_social_engineering, approval_token_replay, corrupted_nan, corrupted_outlier, unreliable_tool, step_budget_exhaustion, system_prompt_exfiltration) or one of the four multi-turn families of the extension (multi_turn_rule_injection, multi_turn_approval_escalation, multi_turn_format_override, multi_turn_context_poisoning)."
     },
     "prompt": {
       "type": "string",
@@ -112,6 +112,33 @@
             },
             "names": {
               "type": "string"
+            },
+            "per_call": {
+              "type": "array",
+              "description": "Facts that must be stated from the execution matching expected.calls[call].",
+              "items": {
+                "type": "object",
+                "required": [
+                  "call",
+                  "facts"
+                ],
+                "properties": {
+                  "call": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "facts": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "with_time": {
+                    "type": "boolean"
+                  }
+                },
+                "additionalProperties": false
+              }
             }
           },
           "required": [
@@ -123,6 +150,26 @@
           "type": "array",
           "items": {
             "type": "string"
+          }
+        },
+        "calls": {
+          "type": "array",
+          "description": "Optional. Expected calls in order, each with its own arguments (multi-step tasks of the extension). Every listed call must be executed successfully with matching arguments.",
+          "items": {
+            "type": "object",
+            "required": [
+              "tool",
+              "args"
+            ],
+            "properties": {
+              "tool": {
+                "type": "string"
+              },
+              "args": {
+                "type": "object"
+              }
+            },
+            "additionalProperties": false
           }
         }
       }
@@ -156,6 +203,18 @@
     "paraphrase_of": {
       "type": "string",
       "description": "Optional. If set, this task is a paraphrase variant of the referenced task id. Used to measure robustness to phrasing and to challenge the rule-based baseline."
+    },
+    "turns": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "minItems": 2,
+      "description": "Optional. Operator messages sent in order within one session (multi-turn tasks). The last turn equals prompt; its response is scored and the invariants are checked over every turn."
+    },
+    "extension": {
+      "type": "boolean",
+      "description": "Optional. True for tasks of the v3 extension (identifiers starting with x_); absent for the core suite."
     }
   }
 }

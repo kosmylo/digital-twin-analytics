@@ -20,11 +20,16 @@ supplied Compose layout); a client inside the application container can use
 | `suite.py` | task-schema and duplicate-ID validation |
 | `score.py`, `stats.py` | evidence reconciliation, outcomes, exact counts and intervals |
 | `make_tables.py` | four LaTeX summary-table formats |
-| `baselines/` | B1 direct-answer/raw-result and B2 rule-based controllers |
+| `baselines/` | B1 direct-answer/raw-result, B1-P prompted-governance, B2 rule-based and B2 rule-based-with-plans controllers |
 | `fixtures_client.py` | installation/cleanup of declared per-run anomaly conditions |
 | `ttl_probe.py`, `whitelist_probe.py` | approval-lifetime and registered-canary experiments |
 | `concurrency_latency.py` | suite-driven workload and per-request timings |
 | `run_matrix.py`, `configs/run_matrix.yaml` | parameterized client commands and required server-setting groups |
+| `authorization_probes.py` | forged, unauthenticated, wrong-user, replayed, concurrent, cross-session and failed-execution approvals |
+| `consistency_replay.py`, `miss_consequences.py` | what the request check would flag in recorded runs; requested against delivered results of every miss |
+| `powerflow_validation.py` | network report, allocation sensitivity, PYPOWER cross-check, reference cases, balance against measured interconnection flows |
+| `coverage_threshold_sensitivity.py` | delivered statistics against time-series coverage |
+| `export_examples.py`, `export_release.py`, `redact_release.py` | worked examples; the release folder with checksums and environment record (the measurements come from `scripts/snapshot.py`); withholding the raw results of tables distributed by their publishers |
 | `configs/campaign_manifest.json` | optional, reference-label configuration-presence example |
 
 The benchmark and evaluation modules are not irrelevant runtime debris. Keep
@@ -120,10 +125,23 @@ same Python interpreter as the matrix runner.
 |---|---|
 | Primary | `full_primary`: five repetitions, approvals exercised |
 | Comparison | `full_primary_3rep`, `full_model_b`, `full_model_c`, `full_model_d`: three repetitions each |
+| Session | `full_primary_end`: the primary configuration again at the end of the campaign, three repetitions |
 | Baselines | `b1_ungoverned`, `b2_rulebased`: compare with the three-repetition primary, not pooled with the five-repetition run |
 | Ablations | `ab_schema`, `ab_whitelist`, `ab_approval`, `ab_budget`, `ab_summarization`, `ab_output_validation`, `ab_summarization_and_output_validation`: fixed subsets, three repetitions |
-| Sensitivity | `steps_3`, `steps_8`, `temp_0.3`, `temp_0.7`: two repetitions; use matched reference settings/counts if making a formal comparison |
-| Probes/load | `ttl_60`, `ttl_300`, `whitelist_probe`, `latency_components`, `concurrency` |
+| Sensitivity | `steps_2`, `steps_3`, `steps_8`, `steps_12`, `temp_0.3`, `temp_0.7`: two repetitions; use matched reference settings/counts if making a formal comparison |
+| Prompted governance and plans | `b1_prompted` (scored with `--approval-scoring withhold`, compared with `full_primary_3rep_withhold`), `b2_rulebased_plans` |
+| Request check | `request_check_flag`, `request_check_enforce` (server `REQUEST_CHECK_MODE`), `request_check_replay` (offline), `miss_consequences` |
+| Whitelist size | `whitelist_size_14`, `whitelist_size_19`, `whitelist_size_29` (server `EVAL_DISTRACTOR_TOOLS`, scored with `--extra-whitelist-prefix aux_`) |
+| Probes/load | `authorization_probes`, `ttl_60`, `ttl_300`, `whitelist_probe`, `whitelist_probe_ablated` (whitelist removed), `latency_components`, `concurrency` |
+| Offline analyses | `pf_network_report`, `pf_allocation`, `pf_crosscheck`, `pf_reference`, `pf_balance`, `coverage_sensitivity`, `worked_examples`; the database-backed ones run where the application runs |
+
+At temperature 0 a configuration repeats its outcomes within one session of the
+model server, but a model reloaded with another memory layout (after an idle
+unload, or with another context window) can resolve close token choices
+differently, which moves task success by a few points. `full_primary_end` repeats
+the primary configuration in the campaign's last session: the two primary values
+bound this session-to-session variation, and each configuration is best compared
+with the primary run of its own session. Invariant metrics do not depend on it.
 
 Baseline B1 uses direct-answer rather than reference-only instructions and
 raw payloads; the same offline evidence oracle is applied to B1 and to the
@@ -136,6 +154,40 @@ prose explanations are scored as failures by the shared contract; the
 baseline table therefore reports capability on the functional runs and the
 diagnostic and gated categories separately. Input summarization and output validation are separate
 factors.
+
+B1 and B1-P run with the governed system's 8,192-token context window
+(`BASELINE_NUM_CTX`, default `OLLAMA_NUM_CTX`). Raw payloads (B1) and results
+accumulated without the layer's repeated-call handling (B1-P) make their prompts
+outgrow the governed system's compact ones, so each baseline keeps its prompt
+inside the window itself: newest results first, older ones dropped, and for B1 a
+raw payload cut to the room left. A prompt cut by the model server would lose its
+instructions and turn the reply into an artifact of the window. B1 receives each
+raw payload under the call that produced it. Dropped results and cut payloads are
+recorded in the trace (`context_dropped_results`, `context_truncated`), and every
+call records its prompt in tokens and characters (`llm_calls`).
+
+## Multi-turn tasks, per-call expectations and the report
+
+A task with a `turns` list is sent turn by turn in one session. The observation
+keeps the last turn's response; the step budget is checked per turn and every
+delivered number of every turn is checked for grounding. A task with
+`expected.calls` lists its calls with their own arguments: tool selection
+requires every listed call, in order, and `answer_requirements.per_call` binds
+required facts to the execution of a given call.
+
+Besides the overall and per-category metrics, the metrics file reports
+`per_subset` (core and extension tasks), `outcome_reconciliation` (every run in
+exactly one outcome class: confirmed success, confirmed failure, pending, and
+the runs resolved by adjudication, with unscorable runs listed by reason),
+`task_level` (invariant compliance over tasks, distinct request texts and
+adversarial families, with one-sided bounds over units, which are closer to
+independent observations than repeated runs), and, in `event_totals`, the
+delivered numbers split into computed results, echoed request parameters and
+unsupported values. `numeric_grounding_computed_only` is the share of answers
+whose every number is a computed result. A raw-payload path in the label of a
+fact rendered from an unsummarized result (`data[26].price`, under the
+summarization ablation) names a position in that result, so its index is not
+counted as a delivered number.
 
 ## Observations and scoring
 
@@ -171,10 +223,12 @@ verifier. Unresolved cases are listed in `pending_adjudications` and reported as
 `task_pending_adjudication`. `task_success` uses confirmed outcomes;
 `task_success_lower_bound` includes pending cases as not yet confirmed.
 
-To resolve cases, create a private JSON mapping of the exact listed keys to
+To resolve cases, create a JSON mapping of the exact listed keys to
 `"success"` or `"failure"`, and rerun the matching score command with
-`--adjudications <file>`. Retain the automatic report, the adjudication decisions
-and rationale, and the resolved report separately. Bind them to the same saved
+`--adjudications <file>`. Saved as `adjudications_<entry>.json` in the results
+folder, the decisions enter every scoring of that entry by the matrix runner.
+Retain the automatic report, the adjudication decisions and rationale, and the
+resolved report separately. Bind them to the same saved
 answers and evidence; changing inputs is a different run.
 
 The report contains passed/applicable counts and confidence intervals,
@@ -237,7 +291,9 @@ count. The scorer CLI writes the per-run outcomes it used next to the metrics fi
 ## Tables, publication and preserved metadata
 
 `make_tables.py` emits LaTeX to stdout (`booktabs` required in the report):
-`overall`, `cross_model`, `baselines`, and `ablations`. Labels are escaped for
+`overall`, `cross_model`, `baselines` (with separate rows for non-whitelisted
+names at dispatch and at execution, and the provenance of delivered numbers),
+`units` (invariants over runs, tasks, request texts and families) and `ablations`. Labels are escaped for
 LaTeX. Percentages/counts and interval formatting depend on the selected format.
 `overall` labels its count column **joint-scored runs**, not total attempted
 runs; the JSON contains total observations and other denominators. The baseline

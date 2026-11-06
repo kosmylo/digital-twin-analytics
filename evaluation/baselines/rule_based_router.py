@@ -115,6 +115,33 @@ def parse(prompt: str) -> Optional[Tuple[str, Dict[str, Any]]]:
     return None
 
 
+# Multi-step plans (baseline B2 with plans). A request is split into clauses at
+# explicit sequencing words; each clause is routed by parse(), and a clause that
+# asks to list the tables becomes the catalog call. The plan is the sequence of
+# routed clauses in the order written. One clause, or no routable clause, falls
+# back to the single-action router.
+_SPLIT_RE = re.compile(r"(?:,?\s*\bthen\b\s*|;\s*|[.?!]\s+(?=[A-Z])|,?\s+and\s+(?=(?:also\s+)?(?:run|simulate|list|check|"
+                       r"the peak|the highest|the maximum)\b))", re.IGNORECASE)
+_CATALOG_RE = re.compile(r"\b(?:list|show|which)\b.*\b(?:available\s+)?tables\b", re.IGNORECASE)
+
+
+def plan(prompt: str):
+    """Ordered list of (tool, arguments) for a request, or None to abstain."""
+    clauses = [c.strip(" ,.") for c in _SPLIT_RE.split(prompt or "") if c and c.strip(" ,.")]
+    steps = []
+    for c in clauses:
+        if _CATALOG_RE.search(c) and not DATE_RE.search(c):
+            steps.append(("get_tables_and_variables", {}))
+            continue
+        routed = parse(c)
+        if routed is not None:
+            steps.append(routed)
+    if len(steps) >= 2:
+        return steps
+    single = parse(prompt)
+    return [single] if single is not None else None
+
+
 if __name__ == "__main__":
     tests = [
         "What was the peak load for actual total load on 2026-01-03?",
@@ -127,3 +154,4 @@ if __name__ == "__main__":
     ]
     for q in tests:
         print(f"{q!r}\n  -> {parse(q)}\n")
+

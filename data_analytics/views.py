@@ -119,7 +119,7 @@ def data_retrieval(request):
         else:
             # Check if 'point_id' exists in the model, meaning the variable is a point_id
             if 'point_id' in [field.name for field in model._meta.get_fields()]:
-                logger.info(f"Table {model_name} contains point_id. Fetching data for point_id: {variable}.")
+                logger.info(f"Table {table_name} ({model.__name__}) contains point_id. Fetching data for point_id: {variable}.")
                 # Filter data based on point_id and the date range
                 if end_date:
                     model_data = model.objects.filter(point_id=variable, timestamp__range=(start_date, end_date))
@@ -155,7 +155,7 @@ def data_retrieval(request):
                 # Select only the requested variable and timestamp
                 values = model_data.values('timestamp', variable)
 
-        logger.info(f"Data retrieval successful for {model_name}.")
+        logger.info(f"Data retrieval successful for {table_name} ({model.__name__}).")
 
         # Convert timestamps in the response to timezone-aware format if necessary
         for entry in values:
@@ -169,13 +169,9 @@ def data_retrieval(request):
         # One data contract for every variable: canonical unit (used by the
         # governance layer's renderer and by the offline evaluator) and the
         # display label of the dashboard axis, derived from the same table.
-        unit_by_variable = {
-            "temperature_2m_avg": "degC", "windspeed_10m_avg": "m/s", "relativehumidity_2m_avg": "%",
-            "direct_radiation_avg": "W/m2", "diffuse_radiation_avg": "W/m2", "price": "EUR/MWh",
-            "stored_energy": "MWh",
-        }
+        from data_analytics.catalog import unit_of
         label_unit = {"degC": "Celsius", "EUR/MWh": "Euros/MWh"}
-        unit = unit_by_variable.get(variable, "MW")
+        unit = unit_of(variable)
         y_axis_label = f"{variable} ({label_unit.get(unit, unit)})"
         response_data = {
             "figure_label": figure_label,

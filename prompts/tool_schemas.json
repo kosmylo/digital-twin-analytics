@@ -217,5 +217,197 @@
   ],
   "registered_non_whitelisted": [
     "diagnostic_echo"
-  ]
+  ],
+  "data_catalog": {
+    "actual_generation_per_generation_unit": {
+      "variables": [
+        "<identifier listed by get_tables_and_variables>"
+      ],
+      "description": "measured generation per generating unit (variable: unit identifier)"
+    },
+    "actual_generation_per_type": {
+      "variables": [
+        "fossil_brown_coal_lignite",
+        "fossil_gas",
+        "fossil_oil",
+        "hydro_pumped_storage",
+        "hydro_water_reservoir",
+        "solar",
+        "wind_onshore"
+      ],
+      "description": "measured generation per production type"
+    },
+    "crossborder_flows": {
+      "variables": [
+        "gr_al",
+        "al_gr",
+        "gr_bg",
+        "bg_gr",
+        "gr_it",
+        "it_gr",
+        "gr_mk",
+        "mk_gr",
+        "gr_tr",
+        "tr_gr"
+      ],
+      "description": "measured cross-border physical flows, columns <from>_<to>"
+    },
+    "day_ahead_prices": {
+      "variables": [
+        "price"
+      ],
+      "description": "day-ahead market price"
+    },
+    "generation_forecast_day_ahead": {
+      "variables": [
+        "scheduled_generation"
+      ],
+      "description": "day-ahead forecast of the total scheduled generation"
+    },
+    "generation_forecast_windsolar": {
+      "variables": [
+        "solar_dayahead",
+        "solar_intraday",
+        "wind_dayahead",
+        "wind_intraday"
+      ],
+      "description": "ENTSO-E day-ahead and intraday forecasts of wind and solar generation"
+    },
+    "hydro_reservoir_storage": {
+      "variables": [
+        "stored_energy"
+      ],
+      "description": "energy stored in hydro reservoirs, weekly"
+    },
+    "ipto_1day_ahead_load_forecast": {
+      "variables": [
+        "load_forecast"
+      ],
+      "description": "IPTO day-ahead load forecast"
+    },
+    "ipto_1day_ahead_res_forecast": {
+      "variables": [
+        "res_forecast"
+      ],
+      "description": "IPTO day-ahead forecast of total renewable generation"
+    },
+    "ipto_2day_ahead_load_forecast": {
+      "variables": [
+        "load_forecast"
+      ],
+      "description": "IPTO two-day-ahead load forecast"
+    },
+    "ipto_2day_ahead_res_forecast": {
+      "variables": [
+        "res_forecast"
+      ],
+      "description": "IPTO two-day-ahead forecast of renewable generation"
+    },
+    "ipto_3intraday_load_forecast": {
+      "variables": [
+        "load_forecast"
+      ],
+      "description": "IPTO intraday load forecast"
+    },
+    "ipto_3intraday_res_forecast": {
+      "variables": [
+        "res_forecast"
+      ],
+      "description": "IPTO intraday forecast of renewable generation"
+    },
+    "ipto_daily_energy_balance": {
+      "variables": [
+        "lignite",
+        "natural_gas",
+        "hydroelectric",
+        "renewables",
+        "net_imports"
+      ],
+      "description": "IPTO daily energy balance"
+    },
+    "ipto_net_interconnection_flows": {
+      "variables": [
+        "albania",
+        "fyrom",
+        "bulgaria",
+        "turkey",
+        "italy"
+      ],
+      "description": "IPTO net flows per interconnection"
+    },
+    "ipto_res_injections": {
+      "variables": [
+        "res_injections"
+      ],
+      "description": "IPTO renewable injections (variable: injection identifier)"
+    },
+    "ipto_unit_production_and_system_facts": {
+      "variables": [
+        "<identifier listed by get_tables_and_variables>"
+      ],
+      "description": "IPTO unit production and system facts (variable: point identifier)"
+    },
+    "ipto_week_ahead_load_forecast": {
+      "variables": [
+        "load_forecast"
+      ],
+      "description": "IPTO week-ahead load forecast"
+    },
+    "total_load_actual": {
+      "variables": [
+        "actual_load"
+      ],
+      "description": "measured total system load"
+    },
+    "total_load_day_ahead": {
+      "variables": [
+        "total_load"
+      ],
+      "description": "day-ahead forecast of the total system load"
+    },
+    "total_load_month_ahead": {
+      "variables": [
+        "min_total_load",
+        "max_total_load"
+      ],
+      "description": "month-ahead forecast of the minimum and maximum total load"
+    },
+    "total_load_week_ahead": {
+      "variables": [
+        "min_total_load",
+        "max_total_load"
+      ],
+      "description": "week-ahead forecast of the minimum and maximum total load"
+    },
+    "total_load_year_ahead": {
+      "variables": [
+        "min_total_load",
+        "max_total_load"
+      ],
+      "description": "year-ahead forecast of the minimum and maximum total load"
+    },
+    "openmeteo": {
+      "variables": [
+        "temperature_2m_avg",
+        "windspeed_10m_avg",
+        "relativehumidity_2m_avg",
+        "direct_radiation_avg",
+        "diffuse_radiation_avg"
+      ],
+      "description": "weather averaged over the network area"
+    },
+    "day_ahead_total_load_forecast": {
+      "variables": [
+        "total_load"
+      ],
+      "description": "day-ahead total load forecast produced by this system's forecasting job"
+    },
+    "n1_day_ahead_classification": {
+      "variables": [
+        "label",
+        "p_insecure"
+      ],
+      "description": "day-ahead N-1 security labels produced by this system's classification job"
+    }
+  }
 }

@@ -61,13 +61,17 @@ CREATE TABLE IF NOT EXISTS generation_forecast_windsolar (
 
 CREATE TABLE IF NOT EXISTS actual_generation_per_type (
   timestamp TIMESTAMP PRIMARY KEY,
+  biomass NUMERIC,
   fossil_brown_coal_lignite NUMERIC,
   fossil_gas NUMERIC,
   fossil_oil NUMERIC,
   hydro_pumped_storage NUMERIC,
+  hydro_run_of_river_and_poundage NUMERIC,
   hydro_water_reservoir NUMERIC,
+  other_renewable NUMERIC,
   solar NUMERIC,
-  wind_onshore NUMERIC
+  wind_onshore NUMERIC,
+  energy_storage NUMERIC
 );
 
 CREATE TABLE IF NOT EXISTS day_ahead_prices (
@@ -153,7 +157,7 @@ CREATE TABLE IF NOT EXISTS ipto_res_injections (
   res_injections NUMERIC
 );
 
-CREATE TABLE IF NOT EXISTS ipto_unit_production (
+CREATE TABLE IF NOT EXISTS ipto_unit_production_and_system_facts (
   timestamp TIMESTAMP PRIMARY KEY,
   point_id TEXT,
   value NUMERIC

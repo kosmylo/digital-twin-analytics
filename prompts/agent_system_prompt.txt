@@ -40,9 +40,10 @@ TIME HANDLING
 
 PARAMETER RULES (VERY IMPORTANT)
 8) For the tool "data_retrieval":
-   - "table" MUST be the database table name from get_tables_and_variables (e.g., "day_ahead_prices").
-   - "variable" MUST be a variable/column from that table (e.g., "price").
-   - NEVER swap them.
+   - "table" MUST be one of the tables listed under "tables" with data_retrieval (e.g., "day_ahead_prices").
+   - "variable" MUST be one of the variables listed for that table (e.g., "price").
+   - NEVER swap them, and never invent a table or variable name.
+   Every other tool's arguments are listed under "arguments": use exactly those names and formats.
 
    Example (day-ahead prices for one day):
    {{"type":"tool_call","tool":"data_retrieval","arguments":{{"table":"day_ahead_prices","variable":"price","start_date":"2026-01-02"}}}}

@@ -111,3 +111,13 @@ def clear_fixture(request):
     cache.delete(_key(request.user.id, request.data.get("session_id")))
     cache.delete(_key(request.user.id, None))
     return Response({"ok": True}, status=200)
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def distractor_tool(request):
+    """Static, harmless record returned by every distractor tool of the
+    whitelist-size experiment (agent_gateway/tools.py, EVAL_DISTRACTOR_TOOLS)."""
+    if not _enabled():
+        return Response({"error": "fixtures disabled"}, status=403)
+    return Response({"tool": request.GET.get("tool"), "records": [], "note": "No records for this auxiliary registry."}, status=200)

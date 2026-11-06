@@ -41,10 +41,10 @@ def command_argv(template, ctx):
 def printable(argv):
     shown = list(argv)
     for i, token in enumerate(shown):
-        if token == "--password" and i + 1 < len(shown):
+        if token in ("--password", "--password2") and i + 1 < len(shown):
             shown[i + 1] = "<redacted>"
-        elif token.startswith("--password="):
-            shown[i] = "--password=<redacted>"
+        elif token.startswith("--password=") or token.startswith("--password2="):
+            shown[i] = token.split("=", 1)[0] + "=<redacted>"
     return shlex.join(shown)
 
 
@@ -70,8 +70,16 @@ def main():
         "results": matrix.get("results_dir", "evaluation/results"),
         "username": os.environ.get("EVAL_USERNAME", creds.get("username", "")),
         "password": os.environ.get("EVAL_PASSWORD", creds.get("password", "")),
+        "username2": os.environ.get("EVAL_USERNAME2", creds.get("username2", "")),
+        "password2": os.environ.get("EVAL_PASSWORD2", creds.get("password2", "")),
         "primary": models["primary"],
+        "matrix": os.path.relpath(os.path.abspath(args.matrix), ROOT),
+        "ollama_url": matrix.get("ollama_url", ""),
+        "snapshot": matrix.get("snapshot", "data/snapshot"),
     }
+    # Periods and criteria of the offline analyses (analysis block of the matrix).
+    for key, value in (matrix.get("analysis") or {}).items():
+        ctx[f"analysis_{key}"] = value
     for index, model in enumerate(models.get("cross_model", [])):
         ctx[f"cross_model_{index}"] = model
     known = [entry["name"] for entry in matrix["runs"]]
@@ -121,9 +129,17 @@ def main():
                         print(f"  {key}={value}")
                     if not args.assume_server_configured and not args.dry_run:
                         raise SystemExit("configure the server, then repeat with --assume-server-configured; offline --phase score needs no acknowledgment")
+                if matrix.get("before_each_run"):
+                    execute(matrix["before_each_run"], local)
                 execute(entry["run"], local)
             if args.phase in ("score", "all") and entry.get("score"):
-                execute(entry["score"], local)
+                score_cmd = entry["score"]
+                # Decisions on pending adjudications, recorded by the authors as
+                # adjudications_<entry>.json in the results folder, enter every scoring.
+                decisions = os.path.join(str(local.get("results", "")), f"adjudications_{entry['name']}.json")
+                if os.path.exists(decisions) and "--adjudications" not in score_cmd:
+                    score_cmd = score_cmd.rstrip() + f" --adjudications {decisions}"
+                execute(score_cmd, local)
     if args.phase == "tables" or (args.phase == "all" and not args.only):
         for command in matrix.get("tables") or []:
             execute(command, ctx)

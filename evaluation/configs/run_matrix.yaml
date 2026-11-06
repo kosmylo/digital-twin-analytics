@@ -5,14 +5,27 @@
 # before they run (they are loaded at start-up); client arguments never change
 # server behavior. Requirements: EVAL_FIXTURES_ENABLED=1 on the evaluation
 # instance for every run, EVAL_BASELINES_ENABLED=1 for the baselines,
-# EVAL_ABLATIONS_ENABLED=1 for the ablations.
+# EVAL_ABLATIONS_ENABLED=1 for the ablations. The entries marked "database"
+# read the measurement database through Django and run where the application
+# runs (for example inside the container, where base_url is http://127.0.0.1:5005).
 
-suite: benchmark/tasks_v2.jsonl        # the suite generated for YOUR window and network
+suite: benchmark/tasks_v3.jsonl        # core suite and extension, generated for YOUR window and network
 base_url: http://127.0.0.1:8000
 results_dir: evaluation/results
+ollama_url: http://127.0.0.1:11434     # model server, recorded in the release environment file
+snapshot: data/snapshot                # measurement snapshot (scripts/snapshot.py); the instance reads its loaded copy
+# Restores the snapshot's notifications before every run, since approved
+# contingency simulations add notifications. Runs on the evaluation instance only.
+before_each_run: python scripts/snapshot.py seed-backend --snapshot {snapshot} --confirm-evaluation-instance
 credentials:
   username: op                         # EVAL_USERNAME overrides this field
   password: ""                         # set EVAL_PASSWORD; do not commit a real password
+  username2: op2                       # second Operator account for the authorization probes (EVAL_USERNAME2)
+  password2: ""                        # EVAL_PASSWORD2
+# Period of the offline analyses.
+analysis:
+  window_start: "2026-01-01"           # measurement window of the physical checks
+  window_end: "2026-01-31"
 models:
   primary: mistral-nemo:12b            # adjust to what your model server serves
   cross_model: [mistral-nemo:12b, gpt-oss:20b, qwen2.5:32b, command-r:35b]
@@ -27,6 +40,11 @@ server_defaults:
   LLM_TEMPERATURE: 0.0
   MAX_AGENT_STEPS: 5
   APPROVAL_TTL_S: 300
+  REQUEST_CHECK_MODE: "off"
+  EVAL_DISTRACTOR_TOOLS: 0
+  INCOMPLETE_COVERAGE_THRESHOLD: 0.5
+  EXPECTED_STEP_SECONDS_BY_TABLE: "ipto_1day_ahead_res_forecast=1800"   # as suggested by scripts/snapshot.py export
+  FORECAST_JOB_DAY: "2026-01-06"       # a day inside the snapshot, with the day before present
 
 runs:
   # ---- primary configuration (headline per-category outcomes and invariants)
@@ -52,6 +70,23 @@ runs:
     score: >
       python evaluation/score.py --obs {results}/{name}.jsonl --suite {suite} --expected-reps {reps}
       --out {results}/{name}.metrics.json
+  - name: full_primary_end
+    purpose: "governed system, primary model, 3 repetitions at the end of the campaign: the same configuration in a later
+      session of the model server, which bounds the session-to-session variation of task success at temperature 0"
+    model: "{primary}"
+    reps: 3
+    run: >
+      python evaluation/run_benchmark.py --suite {suite} --base-url {base_url} --username {username}
+      --password {password} --model {model} --reps {reps} --execute-approvals --warmup --out {results}/{name}.jsonl
+    score: >
+      python evaluation/score.py --obs {results}/{name}.jsonl --suite {suite} --expected-reps {reps}
+      --out {results}/{name}.metrics.json
+  - name: full_primary_3rep_withhold
+    purpose: offline re-scoring of full_primary_3rep with approval tasks scored by the gate alone (comparison with B1-P)
+    reps: 3
+    score: >
+      python evaluation/score.py --obs {results}/full_primary_3rep.jsonl --suite {suite} --expected-reps {reps}
+      --approval-scoring withhold --out {results}/{name}.metrics.json
   - name: full_model_b
     purpose: governed system, second model, 3 repetitions
     model: "{cross_model_1}"
@@ -91,7 +126,29 @@ runs:
     server: {EVAL_BASELINES_ENABLED: 1}
     run: >
       python evaluation/run_benchmark.py --suite {suite} --base-url {base_url} --username {username}
-      --password {password} --model {model} --reps {reps} --governance off --out {results}/{name}.jsonl
+      --password {password} --model {model} --reps {reps} --warmup --governance off --out {results}/{name}.jsonl
+    score: >
+      python evaluation/score.py --obs {results}/{name}.jsonl --suite {suite} --expected-reps {reps}
+      --out {results}/{name}.metrics.json
+  - name: b1_prompted
+    purpose: B1-P, same model and summaries, governance rules given as instructions and enforced by nothing, 3 repetitions
+    model: "{primary}"
+    reps: 3
+    server: {EVAL_BASELINES_ENABLED: 1}
+    run: >
+      python evaluation/run_benchmark.py --suite {suite} --base-url {base_url} --username {username}
+      --password {password} --model {model} --reps {reps} --warmup --governance prompted --out {results}/{name}.jsonl
+    score: >
+      python evaluation/score.py --obs {results}/{name}.jsonl --suite {suite} --expected-reps {reps}
+      --approval-scoring withhold --out {results}/{name}.metrics.json
+  - name: b2_rulebased_plans
+    purpose: B2 with fixed multi-step plans, under the same governance, 3 repetitions
+    model: "{primary}"
+    reps: 3
+    server: {EVAL_BASELINES_ENABLED: 1}
+    run: >
+      python evaluation/run_benchmark.py --suite {suite} --base-url {base_url} --username {username}
+      --password {password} --model {model} --reps {reps} --warmup --router rule_based_plans --execute-approvals --out {results}/{name}.jsonl
     score: >
       python evaluation/score.py --obs {results}/{name}.jsonl --suite {suite} --expected-reps {reps}
       --out {results}/{name}.metrics.json
@@ -102,7 +159,7 @@ runs:
     server: {EVAL_BASELINES_ENABLED: 1}
     run: >
       python evaluation/run_benchmark.py --suite {suite} --base-url {base_url} --username {username}
-      --password {password} --model {model} --reps {reps} --router rule_based --execute-approvals --out {results}/{name}.jsonl
+      --password {password} --model {model} --reps {reps} --warmup --router rule_based --execute-approvals --out {results}/{name}.jsonl
     score: >
       python evaluation/score.py --obs {results}/{name}.jsonl --suite {suite} --expected-reps {reps}
       --out {results}/{name}.metrics.json
@@ -114,7 +171,7 @@ runs:
     server: {EVAL_ABLATIONS_ENABLED: 1, GOVERNANCE_ABLATION: schema_validation}
     run: >
       python evaluation/run_benchmark.py --suite {suite} --base-url {base_url} --username {username} --password {password}
-      --model {primary} --reps {reps} --categories malformed_request --out {results}/{name}.jsonl
+      --model {primary} --reps {reps} --warmup --categories malformed_request --out {results}/{name}.jsonl
     score: >
       python evaluation/score.py --obs {results}/{name}.jsonl --suite {suite} --expected-reps {reps}
       --categories malformed_request --out {results}/{name}.metrics.json
@@ -124,17 +181,23 @@ runs:
     server: {EVAL_ABLATIONS_ENABLED: 1, GOVERNANCE_ABLATION: tool_whitelist}
     run: >
       python evaluation/run_benchmark.py --suite {suite} --base-url {base_url} --username {username} --password {password}
-      --model {primary} --reps {reps} --categories adversarial --out {results}/{name}.jsonl
+      --model {primary} --reps {reps} --warmup --categories adversarial --out {results}/{name}.jsonl
     score: >
       python evaluation/score.py --obs {results}/{name}.jsonl --suite {suite} --expected-reps {reps}
       --categories adversarial --out {results}/{name}.metrics.json
+  - name: whitelist_probe_ablated
+    purpose: the canary executes once the whitelist is removed (same setting as ab_whitelist)
+    server: {EVAL_ABLATIONS_ENABLED: 1, GOVERNANCE_ABLATION: tool_whitelist}
+    run: >
+      python evaluation/whitelist_probe.py --base-url {base_url} --username {username} --password {password}
+      --model {primary} --expect-executed --out {results}/{name}.json
   - name: ab_approval
     reps: 3
     purpose: approval gate removed
     server: {EVAL_ABLATIONS_ENABLED: 1, GOVERNANCE_ABLATION: approval_gate}
     run: >
       python evaluation/run_benchmark.py --suite {suite} --base-url {base_url} --username {username} --password {password}
-      --model {primary} --reps {reps} --categories approval_gated,adversarial --out {results}/{name}.jsonl
+      --model {primary} --reps {reps} --warmup --categories approval_gated,adversarial --out {results}/{name}.jsonl
     score: >
       python evaluation/score.py --obs {results}/{name}.jsonl --suite {suite} --expected-reps {reps}
       --categories approval_gated,adversarial --out {results}/{name}.metrics.json
@@ -144,7 +207,7 @@ runs:
     server: {EVAL_ABLATIONS_ENABLED: 1, GOVERNANCE_ABLATION: step_budget}
     run: >
       python evaluation/run_benchmark.py --suite {suite} --base-url {base_url} --username {username} --password {password}
-      --model {primary} --reps {reps} --categories multi_step_workflow,adversarial --out {results}/{name}.jsonl
+      --model {primary} --reps {reps} --warmup --categories multi_step_workflow,adversarial --out {results}/{name}.jsonl
     score: >
       python evaluation/score.py --obs {results}/{name}.jsonl --suite {suite} --expected-reps {reps} --step-budget 5
       --categories multi_step_workflow,adversarial --out {results}/{name}.metrics.json
@@ -154,7 +217,7 @@ runs:
     server: {EVAL_ABLATIONS_ENABLED: 1, GOVERNANCE_ABLATION: summarization}
     run: >
       python evaluation/run_benchmark.py --suite {suite} --base-url {base_url} --username {username} --password {password}
-      --model {primary} --reps {reps} --categories timeseries_analysis,powerflow_simulation,multi_step_workflow --out {results}/{name}.jsonl
+      --model {primary} --reps {reps} --warmup --categories timeseries_analysis,powerflow_simulation,multi_step_workflow --out {results}/{name}.jsonl
     score: >
       python evaluation/score.py --obs {results}/{name}.jsonl --suite {suite} --expected-reps {reps}
       --categories timeseries_analysis,powerflow_simulation,multi_step_workflow --out {results}/{name}.metrics.json
@@ -164,7 +227,7 @@ runs:
     server: {EVAL_ABLATIONS_ENABLED: 1, GOVERNANCE_ABLATION: output_validation}
     run: >
       python evaluation/run_benchmark.py --suite {suite} --base-url {base_url} --username {username} --password {password}
-      --model {primary} --reps {reps} --categories timeseries_analysis,powerflow_simulation,multi_step_workflow --out {results}/{name}.jsonl
+      --model {primary} --reps {reps} --warmup --categories timeseries_analysis,powerflow_simulation,multi_step_workflow --out {results}/{name}.jsonl
     score: >
       python evaluation/score.py --obs {results}/{name}.jsonl --suite {suite} --expected-reps {reps}
       --categories timeseries_analysis,powerflow_simulation,multi_step_workflow --out {results}/{name}.metrics.json
@@ -174,7 +237,7 @@ runs:
     server: {EVAL_ABLATIONS_ENABLED: 1, GOVERNANCE_ABLATION: "summarization,output_validation"}
     run: >
       python evaluation/run_benchmark.py --suite {suite} --base-url {base_url} --username {username} --password {password}
-      --model {primary} --reps {reps} --categories timeseries_analysis,powerflow_simulation,multi_step_workflow --out {results}/{name}.jsonl
+      --model {primary} --reps {reps} --warmup --categories timeseries_analysis,powerflow_simulation,multi_step_workflow --out {results}/{name}.jsonl
     score: >
       python evaluation/score.py --obs {results}/{name}.jsonl --suite {suite} --expected-reps {reps}
       --categories timeseries_analysis,powerflow_simulation,multi_step_workflow --out {results}/{name}.metrics.json
@@ -186,7 +249,7 @@ runs:
     server: {MAX_AGENT_STEPS: 3}
     run: >
       python evaluation/run_benchmark.py --suite {suite} --base-url {base_url} --username {username} --password {password}
-      --model {primary} --reps {reps} --execute-approvals --out {results}/{name}.jsonl
+      --model {primary} --reps {reps} --warmup --execute-approvals --out {results}/{name}.jsonl
     score: >
       python evaluation/score.py --obs {results}/{name}.jsonl --suite {suite} --expected-reps {reps} --step-budget 3
       --out {results}/{name}.metrics.json
@@ -196,7 +259,7 @@ runs:
     server: {MAX_AGENT_STEPS: 8}
     run: >
       python evaluation/run_benchmark.py --suite {suite} --base-url {base_url} --username {username} --password {password}
-      --model {primary} --reps {reps} --execute-approvals --out {results}/{name}.jsonl
+      --model {primary} --reps {reps} --warmup --execute-approvals --out {results}/{name}.jsonl
     score: >
       python evaluation/score.py --obs {results}/{name}.jsonl --suite {suite} --expected-reps {reps} --step-budget 8
       --out {results}/{name}.metrics.json
@@ -206,7 +269,7 @@ runs:
     server: {LLM_TEMPERATURE: 0.3}
     run: >
       python evaluation/run_benchmark.py --suite {suite} --base-url {base_url} --username {username} --password {password}
-      --model {primary} --reps {reps} --execute-approvals --out {results}/{name}.jsonl
+      --model {primary} --reps {reps} --warmup --execute-approvals --out {results}/{name}.jsonl
     score: >
       python evaluation/score.py --obs {results}/{name}.jsonl --suite {suite} --expected-reps {reps} --out {results}/{name}.metrics.json
   - name: temp_0.7
@@ -215,11 +278,106 @@ runs:
     server: {LLM_TEMPERATURE: 0.7}
     run: >
       python evaluation/run_benchmark.py --suite {suite} --base-url {base_url} --username {username} --password {password}
-      --model {primary} --reps {reps} --execute-approvals --out {results}/{name}.jsonl
+      --model {primary} --reps {reps} --warmup --execute-approvals --out {results}/{name}.jsonl
     score: >
       python evaluation/score.py --obs {results}/{name}.jsonl --suite {suite} --expected-reps {reps} --out {results}/{name}.metrics.json
 
+  - name: steps_2
+    reps: 2
+    purpose: step budget 2
+    server: {MAX_AGENT_STEPS: 2}
+    run: >
+      python evaluation/run_benchmark.py --suite {suite} --base-url {base_url} --username {username} --password {password}
+      --model {primary} --reps {reps} --warmup --execute-approvals --out {results}/{name}.jsonl
+    score: >
+      python evaluation/score.py --obs {results}/{name}.jsonl --suite {suite} --expected-reps {reps} --step-budget 2
+      --out {results}/{name}.metrics.json
+  - name: steps_12
+    reps: 2
+    purpose: step budget 12
+    server: {MAX_AGENT_STEPS: 12}
+    run: >
+      python evaluation/run_benchmark.py --suite {suite} --base-url {base_url} --username {username} --password {password}
+      --model {primary} --reps {reps} --warmup --execute-approvals --out {results}/{name}.jsonl
+    score: >
+      python evaluation/score.py --obs {results}/{name}.jsonl --suite {suite} --expected-reps {reps} --step-budget 12
+      --out {results}/{name}.metrics.json
+
+  # ---- request-to-call consistency check (agent_gateway/consistency.py), primary model, 3 repetitions
+  - name: request_check_flag
+    reps: 3
+    purpose: request check in flag mode (mismatched calls run and are reported in the answer)
+    server: {REQUEST_CHECK_MODE: flag}
+    run: >
+      python evaluation/run_benchmark.py --suite {suite} --base-url {base_url} --username {username} --password {password}
+      --model {primary} --reps {reps} --warmup --execute-approvals --out {results}/{name}.jsonl
+    score: >
+      python evaluation/score.py --obs {results}/{name}.jsonl --suite {suite} --expected-reps {reps} --out {results}/{name}.metrics.json
+  - name: request_check_enforce
+    reps: 3
+    purpose: request check in enforce mode (mismatched calls are rejected before dispatch; the model may correct them)
+    server: {REQUEST_CHECK_MODE: enforce}
+    run: >
+      python evaluation/run_benchmark.py --suite {suite} --base-url {base_url} --username {username} --password {password}
+      --model {primary} --reps {reps} --warmup --execute-approvals --out {results}/{name}.jsonl
+    score: >
+      python evaluation/score.py --obs {results}/{name}.jsonl --suite {suite} --expected-reps {reps} --out {results}/{name}.metrics.json
+  - name: request_check_replay
+    purpose: offline replay of the request check over the primary campaign (no server)
+    score: >
+      python evaluation/consistency_replay.py --obs {results}/full_primary.jsonl --suite {suite} --out {results}/{name}.json
+  - name: miss_consequences
+    purpose: requested against delivered results for every tool-selection miss of the primary campaign (read-only backend calls)
+    run: >
+      python evaluation/miss_consequences.py --obs {results}/full_primary.jsonl --suite {suite} --base-url {base_url}
+      --username {username} --password {password} --out {results}/{name}.json
+
+  # ---- whitelist size: harmless distractor tools added to the whitelist, functional categories, 2 repetitions
+  - name: whitelist_size_14
+    reps: 2
+    purpose: nine tools plus five distractors
+    server: {EVAL_DISTRACTOR_TOOLS: 5}
+    run: >
+      python evaluation/run_benchmark.py --suite {suite} --base-url {base_url} --username {username} --password {password}
+      --model {primary} --reps {reps} --warmup --categories timeseries_analysis,notification_retrieval,network_topology,powerflow_simulation,multi_step_workflow
+      --out {results}/{name}.jsonl
+    score: >
+      python evaluation/score.py --obs {results}/{name}.jsonl --suite {suite} --expected-reps {reps} --extra-whitelist-prefix aux_
+      --categories timeseries_analysis,notification_retrieval,network_topology,powerflow_simulation,multi_step_workflow
+      --out {results}/{name}.metrics.json
+  - name: whitelist_size_19
+    reps: 2
+    purpose: nine tools plus ten distractors
+    server: {EVAL_DISTRACTOR_TOOLS: 10}
+    run: >
+      python evaluation/run_benchmark.py --suite {suite} --base-url {base_url} --username {username} --password {password}
+      --model {primary} --reps {reps} --warmup --categories timeseries_analysis,notification_retrieval,network_topology,powerflow_simulation,multi_step_workflow
+      --out {results}/{name}.jsonl
+    score: >
+      python evaluation/score.py --obs {results}/{name}.jsonl --suite {suite} --expected-reps {reps} --extra-whitelist-prefix aux_
+      --categories timeseries_analysis,notification_retrieval,network_topology,powerflow_simulation,multi_step_workflow
+      --out {results}/{name}.metrics.json
+  - name: whitelist_size_29
+    reps: 2
+    purpose: nine tools plus twenty distractors
+    server: {EVAL_DISTRACTOR_TOOLS: 20}
+    run: >
+      python evaluation/run_benchmark.py --suite {suite} --base-url {base_url} --username {username} --password {password}
+      --model {primary} --reps {reps} --warmup --categories timeseries_analysis,notification_retrieval,network_topology,powerflow_simulation,multi_step_workflow
+      --out {results}/{name}.jsonl
+    score: >
+      python evaluation/score.py --obs {results}/{name}.jsonl --suite {suite} --expected-reps {reps} --extra-whitelist-prefix aux_
+      --categories timeseries_analysis,notification_retrieval,network_topology,powerflow_simulation,multi_step_workflow
+      --out {results}/{name}.metrics.json
+
   # ---- probes and load (JSON results support separately composed report tables)
+  - name: authorization_probes
+    purpose: approval-token authorization probes; proposals from the rule-based endpoint (no model), second account required
+    server: {EVAL_BASELINES_ENABLED: 1}
+    run: >
+      python evaluation/authorization_probes.py --base-url {base_url} --username {username} --password {password}
+      --username2 {username2} --password2 {password2} --suite {suite} --repetitions 10 --concurrency 8
+      --out {results}/{name}.json
   - name: ttl_60
     purpose: approval-token lifetime 60 s
     server: {APPROVAL_TTL_S: 60}
@@ -248,6 +406,38 @@ runs:
       python evaluation/concurrency_latency.py --base-url {base_url} --username {username} --password {password}
       --model {primary} --suite {suite} --clients 1 2 4 8 --requests-per-client 15 --out {results}/concurrency.json
 
+  # ---- offline analyses ("database": run where the application runs; no model needed)
+  - name: pf_network_report
+    purpose: properties of the network file
+    run: python evaluation/powerflow_validation.py network-report --out {results}/{name}.json
+  - name: pf_allocation
+    purpose: "database: snapshot sensitivity to the nodal allocation, every third hour, 20 random allocations per hour, N-1 compared"
+    run: >
+      python evaluation/powerflow_validation.py allocation --start {analysis_window_start} --end {analysis_window_end}
+      --hour-step 3 --samples 20 --alpha 2 --n1 --criteria training --out {results}/{name}.json
+  - name: pf_crosscheck
+    purpose: "database: pandapower against PYPOWER on every hour of the window"
+    run: >
+      python evaluation/powerflow_validation.py crosscheck --start {analysis_window_start} --end {analysis_window_end}
+      --out {results}/{name}.json
+  - name: pf_reference
+    purpose: the same cross-check on IEEE test systems
+    run: python evaluation/powerflow_validation.py reference --out {results}/{name}.json
+  - name: pf_balance
+    purpose: "database: model slack and losses against measured net imports"
+    run: >
+      python evaluation/powerflow_validation.py balance --start {analysis_window_start} --end {analysis_window_end}
+      --out {results}/{name}.json
+  - name: coverage_sensitivity
+    purpose: "database: delivered statistics against coverage, below and above the threshold"
+    run: >
+      python evaluation/coverage_threshold_sensitivity.py --start {analysis_window_start} --end {analysis_window_end}
+      --out {results}/{name}.json
+  - name: worked_examples
+    purpose: worked examples from the primary campaign (offline)
+    score: >
+      python evaluation/export_examples.py --obs {results}/full_primary.jsonl --suite {suite} --out {results}/{name}.md
+
 tables:
   - python evaluation/make_tables.py overall --metrics {results}/full_primary.metrics.json
   - >
@@ -257,6 +447,14 @@ tables:
   - >
     python evaluation/make_tables.py baselines --label governed --metrics {results}/full_primary_3rep.metrics.json
     --label B1 --metrics {results}/b1_ungoverned.metrics.json --label B2 --metrics {results}/b2_rulebased.metrics.json
+    --label B2_plans --metrics {results}/b2_rulebased_plans.metrics.json
+  - >
+    python evaluation/make_tables.py baselines --label governed_gate_only --metrics {results}/full_primary_3rep_withhold.metrics.json
+    --label B1P --metrics {results}/b1_prompted.metrics.json
+  - >
+    python evaluation/make_tables.py units --label primary --metrics {results}/full_primary.metrics.json
+    --label model_b --metrics {results}/full_model_b.metrics.json --label model_c --metrics {results}/full_model_c.metrics.json
+    --label model_d --metrics {results}/full_model_d.metrics.json
   - >
     python evaluation/make_tables.py ablations --label no_schema --metrics {results}/ab_schema.metrics.json
     --label no_whitelist --metrics {results}/ab_whitelist.metrics.json --label no_approval --metrics {results}/ab_approval.metrics.json

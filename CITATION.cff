@@ -11,4 +11,8 @@ authors:
     given-names: Emmanouel
 repository-code: "https://github.com/kosmylo/digital-twin-analytics"
 license: Apache-2.0
-version: 1.0.0
+version: 1.1.0
+identifiers:
+  - type: doi
+    value: 10.5281/zenodo.24013237
+    description: Measurement snapshot and evaluation records of the paper
